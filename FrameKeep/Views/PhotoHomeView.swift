@@ -2,12 +2,17 @@ import SwiftUI
 
 struct PhotoHomeView: View {
     @Environment(Library.self) private var library
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    @State private var focusedIndex = 1
+    @State private var dragOffset: CGFloat = 0
     @State private var selectedPackID: UUID?
     @State private var showTrashSheet = false
     @State private var selectionTrigger = 0
 
     var body: some View {
         let packs = library.photoPacks
+        let safeFocus = packs.isEmpty ? 0 : min(focusedIndex, packs.count - 1)
 
         VStack(spacing: 0) {
             topBar
@@ -16,19 +21,34 @@ struct PhotoHomeView: View {
                 emptyState
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                albumsStage(packs: packs)
+                fanCarousel(packs: packs, safeFocus: safeFocus)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                Text("轻点任意相册 · 每组 \(library.batchSize) 张")
-                    .font(.caption)
-                    .foregroundStyle(.white.opacity(0.38))
-                    .padding(.bottom, 12)
+                bottomIndicator(packs: packs, safeFocus: safeFocus)
             }
         }
         .background(Color.black.ignoresSafeArea())
         .environment(\.colorScheme, .dark)
         .toolbarColorScheme(.dark, for: .tabBar)
         .sensoryFeedback(.selection, trigger: selectionTrigger)
+        .onAppear {
+            if packs.count == 3 {
+                focusedIndex = 1
+            } else {
+                focusedIndex = 0
+            }
+        }
+        .onChange(of: library.packsToken) {
+            dragOffset = 0
+            focusedIndex = library.photoPacks.count == 3 ? 1 : 0
+        }
+        .onChange(of: packs.count) { _, newCount in
+            if newCount == 0 {
+                focusedIndex = 0
+            } else if focusedIndex >= newCount {
+                focusedIndex = newCount - 1
+            }
+        }
         .fullScreenCover(
             isPresented: Binding(
                 get: { selectedPackID != nil },
@@ -49,7 +69,7 @@ struct PhotoHomeView: View {
         }
     }
 
-    // MARK: - Top Minimal Bar
+    // MARK: - Minimal Top Bar
 
     private var topBar: some View {
         @Bindable var library = library
@@ -131,7 +151,7 @@ struct PhotoHomeView: View {
 
             Button {
                 selectionTrigger += 1
-                withAnimation(.spring(response: 0.42, dampingFraction: 0.82)) {
+                withAnimation(.spring(response: 0.42, dampingFraction: 0.84)) {
                     library.generatePhotoPacks(allowRevisit: library.unreviewedPhotoCount == 0)
                 }
             } label: {
@@ -150,70 +170,109 @@ struct PhotoHomeView: View {
         .padding(.bottom, 6)
     }
 
-    // MARK: - QuLiu-Style 3 Random Photo Stacks Stage
+    // MARK: - QuLiu Horizontal 3-Card Fan Carousel
 
-    private func albumsStage(packs: [PhotoAlbumPack]) -> some View {
+    private func fanCarousel(packs: [PhotoAlbumPack], safeFocus: Int) -> some View {
         GeometryReader { geo in
             let w = geo.size.width
             let h = geo.size.height
-            let cardW = min(w * 0.425, h * 0.295, 198)
-            let cardH = cardW * 1.18
+            let cardW = min(w * 0.72, h * 0.58, 320)
+            let cardH = min(h * 0.80, cardW * 1.42)
+            let step = cardW * 0.88
+            let fractionalOffset = dragOffset / max(1, step)
 
             ZStack {
                 ForEach(Array(packs.enumerated()), id: \.element.id) { idx, pack in
-                    let layout = stackSlot(index: idx, total: packs.count, width: w, height: h)
                     let photos = library.items(in: pack.id)
-
                     if let cover = photos.first {
+                        // Relative position around center (-1 = left, 0 = center, +1 = right)
+                        let relative = CGFloat(idx - safeFocus) + fractionalOffset
+                        let absRel = abs(relative)
+                        let scale = max(0.80, 1.0 - absRel * 0.13)
+                        let angle = reduceMotion ? 0.0 : Double(relative) * 7.5
+                        let xOffset = relative * step
+                        let yOffset = reduceMotion ? 0.0 : min(28, absRel * 18)
+                        let cardOpacity = max(0.45, 1.0 - absRel * 0.34)
+                        let isFocused = idx == safeFocus
+
                         Button {
                             selectionTrigger += 1
-                            selectedPackID = pack.id
+                            if isFocused {
+                                selectedPackID = pack.id
+                            } else {
+                                withAnimation(.spring(response: 0.34, dampingFraction: 0.84)) {
+                                    focusedIndex = idx
+                                }
+                            }
                         } label: {
-                            PhotoStackCard(
+                            AlbumFanCard(
                                 cover: cover,
-                                backFirst: photos.count > 1 ? photos[1] : nil,
-                                backSecond: photos.count > 2 ? photos[2] : nil,
                                 count: photos.count,
                                 subtitle: pack.subtitle,
-                                alignTrailing: packs.count == 3 && idx == 1,
+                                isFocused: isFocused,
                                 width: cardW,
                                 height: cardH
                             )
                         }
-                        .buttonStyle(StackPressStyle())
-                        .rotationEffect(.degrees(layout.angle))
-                        .position(x: layout.x, y: layout.y)
-                        .zIndex(Double(idx + 1))
-                        .transition(.scale(scale: 0.92).combined(with: .opacity))
+                        .buttonStyle(FanPressStyle())
+                        .scaleEffect(scale)
+                        .rotationEffect(.degrees(angle), anchor: .bottom)
+                        .offset(x: xOffset, y: yOffset)
+                        .opacity(cardOpacity)
+                        .zIndex(10 - Double(absRel) * 5)
                         .accessibilityIdentifier("photo.pack.\(idx)")
                         .accessibilityLabel("随机相册 \(idx + 1)，共 \(photos.count) 张照片")
+                        .accessibilityHint(isFocused ? "轻点进入整理" : "轻点切换到中间")
                     }
                 }
             }
             .frame(width: w, height: h)
-            .animation(.spring(response: 0.44, dampingFraction: 0.84), value: library.packsToken)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 14)
+                    .onChanged { value in
+                        let tx = value.translation.width
+                        let atLeftEdge = safeFocus == 0 && tx > 0
+                        let atRightEdge = safeFocus == packs.count - 1 && tx < 0
+                        dragOffset = (atLeftEdge || atRightEdge) ? tx * 0.25 : tx
+                    }
+                    .onEnded { value in
+                        let tx = value.translation.width
+                        let predicted = value.predictedEndTranslation.width
+                        var target = safeFocus
+                        if (tx < -50 || predicted < -cardW * 0.45) && safeFocus < packs.count - 1 {
+                            target = safeFocus + 1
+                        } else if (tx > 50 || predicted > cardW * 0.45) && safeFocus > 0 {
+                            target = safeFocus - 1
+                        }
+                        if target != safeFocus { selectionTrigger += 1 }
+                        withAnimation(.spring(response: 0.34, dampingFraction: 0.84)) {
+                            focusedIndex = target
+                            dragOffset = 0
+                        }
+                    }
+            )
+            .animation(.spring(response: 0.42, dampingFraction: 0.84), value: library.packsToken)
         }
     }
 
-    private func stackSlot(index: Int, total: Int, width: CGFloat, height: CGFloat) -> (x: CGFloat, y: CGFloat, angle: Double) {
-        switch total {
-        case 1:
-            return (width * 0.50, height * 0.48, -2.0)
-        case 2:
-            if index == 0 {
-                return (width * 0.34, height * 0.32, -4.5)
-            } else {
-                return (width * 0.66, height * 0.66, 4.5)
+    // MARK: - Minimal Bottom Dots & Hint
+
+    private func bottomIndicator(packs: [PhotoAlbumPack], safeFocus: Int) -> some View {
+        VStack(spacing: 10) {
+            HStack(spacing: 7) {
+                ForEach(0..<packs.count, id: \.self) { idx in
+                    Capsule()
+                        .fill(idx == safeFocus ? Color.white : Color.white.opacity(0.24))
+                        .frame(width: idx == safeFocus ? 22 : 7, height: 5)
+                        .animation(.snappy(duration: 0.22), value: safeFocus)
+                }
             }
-        default:
-            switch index {
-            case 0:
-                return (width * 0.29, height * 0.20, -4.8)
-            case 1:
-                return (width * 0.72, height * 0.50, 4.5)
-            default:
-                return (width * 0.30, height * 0.80, -3.0)
-            }
+
+            Text("左右切换相册 · 轻点开始整理")
+                .font(.caption)
+                .foregroundStyle(.white.opacity(0.4))
+                .padding(.bottom, 14)
         }
     }
 
@@ -263,100 +322,71 @@ struct PhotoHomeView: View {
     }
 }
 
-// MARK: - Stacked Photo Album Cover Card
+// MARK: - Hero Album Fan Card
 
-private struct PhotoStackCard: View {
+private struct AlbumFanCard: View {
     let cover: Media
-    let backFirst: Media?
-    let backSecond: Media?
     let count: Int
     let subtitle: String?
-    let alignTrailing: Bool
+    let isFocused: Bool
     let width: CGFloat
     let height: CGFloat
 
-    private let cornerRadius: CGFloat = 18
+    private let cornerRadius: CGFloat = 26
 
     var body: some View {
-        ZStack {
-            // 3rd photo peeking softly in back
-            if let backSecond {
-                Picture(item: backSecond, pixels: 480)
-                    .frame(width: width * 0.94, height: height * 0.94)
-                    .clipShape(.rect(cornerRadius: cornerRadius, style: .continuous))
-                    .overlay(Color.black.opacity(0.46).clipShape(.rect(cornerRadius: cornerRadius, style: .continuous)))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                            .stroke(.white.opacity(0.10), lineWidth: 0.6)
-                    )
-                    .rotationEffect(.degrees(6.5))
-                    .offset(x: 11, y: -7)
-            }
+        ZStack(alignment: .bottomLeading) {
+            Picture(item: cover, pixels: 1200)
+                .frame(width: width, height: height)
 
-            // 2nd photo peeking slightly behind cover
-            if let backFirst {
-                Picture(item: backFirst, pixels: 520)
-                    .frame(width: width * 0.96, height: height * 0.96)
-                    .clipShape(.rect(cornerRadius: cornerRadius, style: .continuous))
-                    .overlay(Color.black.opacity(0.26).clipShape(.rect(cornerRadius: cornerRadius, style: .continuous)))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                            .stroke(.white.opacity(0.12), lineWidth: 0.6)
-                    )
-                    .rotationEffect(.degrees(-4.5))
-                    .offset(x: -8, y: -4)
-            }
-
-            // Cover photo (always the 1st photo in the album)
-            ZStack(alignment: .bottomLeading) {
-                Picture(item: cover, pixels: 760)
-                    .frame(width: width, height: height)
-
+            if isFocused {
                 LinearGradient(
                     stops: [
-                        .init(color: .clear, location: 0.56),
-                        .init(color: .black.opacity(0.72), location: 1.0)
+                        .init(color: .clear, location: 0.62),
+                        .init(color: .black.opacity(0.68), location: 1.0)
                     ],
                     startPoint: .top,
                     endPoint: .bottom
                 )
 
                 HStack(alignment: .bottom) {
-                    if alignTrailing { Spacer() }
-                    VStack(alignment: alignTrailing ? .trailing : .leading, spacing: 2) {
+                    VStack(alignment: .leading, spacing: 3) {
                         if let subtitle, !subtitle.isEmpty {
                             Text(subtitle)
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(.white.opacity(0.86))
-                                .lineLimit(1)
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.white.opacity(0.84))
                         }
-                        Text("\(count) 张")
-                            .font(.subheadline.weight(.semibold))
+                        Text("\(count) 张照片")
+                            .font(.title3.weight(.semibold))
                             .foregroundStyle(.white)
                             .monospacedDigit()
                     }
-                    if !alignTrailing { Spacer() }
+                    Spacer()
+                    Image(systemName: "arrow.up.right")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 34, height: 34)
+                        .background(.white.opacity(0.18), in: Circle())
                 }
-                .padding(.horizontal, 12)
-                .padding(.bottom, 11)
+                .padding(.horizontal, 18)
+                .padding(.bottom, 18)
+                .transition(.opacity)
             }
-            .frame(width: width, height: height)
-            .clipShape(.rect(cornerRadius: cornerRadius, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .stroke(.white.opacity(0.16), lineWidth: 0.8)
-            )
-            .shadow(color: .black.opacity(0.65), radius: 18, y: 10)
         }
-        .frame(width: width + 24, height: height + 18)
-        .contentShape(Rectangle())
+        .frame(width: width, height: height)
+        .clipShape(.rect(cornerRadius: cornerRadius, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .stroke(.white.opacity(isFocused ? 0.18 : 0.08), lineWidth: 0.8)
+        )
+        .shadow(color: .black.opacity(isFocused ? 0.65 : 0.40), radius: isFocused ? 26 : 14, y: 14)
     }
 }
 
-private struct StackPressStyle: ButtonStyle {
+private struct FanPressStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .scaleEffect(configuration.isPressed ? 0.95 : 1.0)
-            .animation(.spring(response: 0.24, dampingFraction: 0.78), value: configuration.isPressed)
+            .scaleEffect(configuration.isPressed ? 0.97 : 1.0)
+            .animation(.spring(response: 0.24, dampingFraction: 0.8), value: configuration.isPressed)
     }
 }

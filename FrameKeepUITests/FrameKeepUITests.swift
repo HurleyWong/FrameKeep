@@ -9,7 +9,7 @@ final class FrameKeepUITests: XCTestCase {
         app = XCUIApplication()
         app.launchArguments = ["-samples", "-AppleLanguages", "(zh-Hans)"]
         app.launch()
-        XCTAssertTrue(app.buttons["photo.pack.0"].waitForExistence(timeout: 12))
+        XCTAssertTrue(app.buttons["photo.pack.1"].waitForExistence(timeout: 12))
     }
 
     private func capture(_ name: String) {
@@ -24,14 +24,14 @@ final class FrameKeepUITests: XCTestCase {
         XCTAssertTrue(app.tabBars.buttons["视频"].exists)
         XCTAssertTrue(app.tabBars.buttons["统计"].exists)
 
-        // Photo home shows 3 random albums
+        // Photo home shows 3 random albums in horizontal fan (center = index 1)
         XCTAssertTrue(app.buttons["photo.pack.0"].exists)
         XCTAssertTrue(app.buttons["photo.pack.1"].exists)
         XCTAssertTrue(app.buttons["photo.pack.2"].exists)
-        capture("Photos-ThreeAlbums")
+        capture("Photos-ThreeAlbums-Fan")
 
-        // Tap first album to enter black-canvas photo browser
-        app.buttons["photo.pack.0"].tap()
+        // Tap center album to enter black-canvas photo browser
+        app.buttons["photo.pack.1"].tap()
         let counter = app.staticTexts["photo.counter"]
         XCTAssertTrue(counter.waitForExistence(timeout: 5))
         XCTAssertEqual(counter.label, "1 / 8")
@@ -47,11 +47,11 @@ final class FrameKeepUITests: XCTestCase {
 
         // Back button returns to the 3 random albums
         app.buttons["photo.back"].tap()
-        XCTAssertTrue(app.buttons["photo.pack.0"].waitForExistence(timeout: 4))
+        XCTAssertTrue(app.buttons["photo.pack.1"].waitForExistence(timeout: 4))
     }
 
     func testSwipeUpDeletesAndUndoRestores() {
-        app.buttons["photo.pack.0"].tap()
+        app.buttons["photo.pack.1"].tap()
         let counter = app.staticTexts["photo.counter"]
         XCTAssertTrue(counter.waitForExistence(timeout: 5))
         XCTAssertEqual(counter.label, "1 / 8")
@@ -76,7 +76,7 @@ final class FrameKeepUITests: XCTestCase {
         XCTAssertTrue(app.buttons["video.like"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["video.share"].exists)
         XCTAssertTrue(app.buttons["video.delete"].exists)
-        capture("Videos-Feed")
+        capture("Videos-Feed-Douyin")
 
         app.buttons["video.like"].tap()
         app.buttons["video.delete"].tap()

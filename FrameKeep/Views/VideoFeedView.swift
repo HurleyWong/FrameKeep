@@ -304,10 +304,8 @@ private struct VideoFeedPage: View {
     @State private var userPaused = false
     @State private var loadingVideo = false
     @State private var loadFailed = false
-    @State private var progress: Double = 0
     @State private var fileSizeBytes: Int64?
     @State private var showHeartBurst = false
-    @State private var timeObserver: Any?
     @State private var endObserver: NSObjectProtocol?
 
     var body: some View {
@@ -325,7 +323,6 @@ private struct VideoFeedPage: View {
                 )
                 .ignoresSafeArea()
             } else if item.demoVideo {
-                // Clean visual indicator in demo mode
                 Color.black.opacity(0.18)
             }
 
@@ -341,12 +338,13 @@ private struct VideoFeedPage: View {
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel("视频，\(item.day)，时长 \(item.duration)")
                 .accessibilityHint("轻点暂停或播放，双击喜欢，上下滑动切换视频")
-                .accessibilityIdentifier("video.surface")
+                .accessibilityIdentifier(isCurrentPage ? "video.surface" : "video.surface.offscreen")
+                .accessibilityHidden(!isCurrentPage)
 
             // Top & bottom subtle gradient scrims for legibility
             VStack(spacing: 0) {
                 LinearGradient(
-                    colors: [.black.opacity(0.45), .clear],
+                    colors: [.black.opacity(0.42), .clear],
                     startPoint: .top,
                     endPoint: .bottom
                 )
@@ -359,7 +357,7 @@ private struct VideoFeedPage: View {
                     startPoint: .top,
                     endPoint: .bottom
                 )
-                .frame(height: 220)
+                .frame(height: 230)
             }
             .allowsHitTesting(false)
 
@@ -395,50 +393,12 @@ private struct VideoFeedPage: View {
                 }
             }
 
-            // Bottom overlay: Left metadata + Right TikTok-style action rail + Hairline progress bar
-            VStack(spacing: 12) {
+            // Right-side Douyin-style action rail (elevated into natural middle-lower-right thumb zone)
+            VStack {
                 Spacer()
-
-                HStack(alignment: .bottom, spacing: 16) {
-                    // Bottom-left minimal info
-                    VStack(alignment: .leading, spacing: 6) {
-                        Button(action: onTapDay) {
-                            HStack(spacing: 5) {
-                                Text(item.day)
-                                    .font(.headline)
-                                if item.date != nil {
-                                    Image(systemName: "chevron.right")
-                                        .font(.caption.weight(.semibold))
-                                        .opacity(0.75)
-                                }
-                            }
-                            .foregroundStyle(.white)
-                        }
-                        .buttonStyle(.plain)
-
-                        HStack(spacing: 8) {
-                            if !item.time.isEmpty {
-                                Text(item.time)
-                            }
-                            Text("·")
-                            Text(item.duration).monospacedDigit()
-                            if let bytes = fileSizeBytes, bytes > 0 {
-                                Text("·")
-                                Text(Formatters.byteString(bytes)).monospacedDigit()
-                            }
-                            if item.demoVideo {
-                                Text("· 演示")
-                            }
-                        }
-                        .font(.subheadline)
-                        .foregroundStyle(.white.opacity(0.82))
-                    }
-                    .shadow(color: .black.opacity(0.35), radius: 6, y: 2)
-
+                HStack {
                     Spacer()
-
-                    // Right-side short-video action rail: 喜欢 · 分享 · 删除
-                    VStack(spacing: 20) {
+                    VStack(spacing: 22) {
                         railButton(
                             icon: isFavorite ? "heart.fill" : "heart",
                             label: isFavorite ? "已喜欢" : "喜欢",
@@ -482,17 +442,59 @@ private struct VideoFeedPage: View {
                     }
                     .accessibilityHidden(!isCurrentPage)
                 }
+                .padding(.trailing, 14)
+                .padding(.bottom, max(136, safeBottom + 126))
+            }
+
+            // Bottom-left metadata + smooth 60fps CALayer progress bar
+            VStack(spacing: 12) {
+                Spacer()
+
+                HStack {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Button(action: onTapDay) {
+                            HStack(spacing: 5) {
+                                Text(item.day)
+                                    .font(.headline)
+                                if item.date != nil {
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption.weight(.semibold))
+                                        .opacity(0.75)
+                                }
+                            }
+                            .foregroundStyle(.white)
+                        }
+                        .buttonStyle(.plain)
+
+                        HStack(spacing: 8) {
+                            if !item.time.isEmpty {
+                                Text(item.time)
+                            }
+                            Text("·")
+                            Text(item.duration).monospacedDigit()
+                            if let bytes = fileSizeBytes, bytes > 0 {
+                                Text("·")
+                                Text(Formatters.byteString(bytes)).monospacedDigit()
+                            }
+                            if item.demoVideo {
+                                Text("· 演示")
+                            }
+                        }
+                        .font(.subheadline)
+                        .foregroundStyle(.white.opacity(0.84))
+                    }
+                    .shadow(color: .black.opacity(0.35), radius: 6, y: 2)
+
+                    Spacer(minLength: 72)
+                }
                 .padding(.horizontal, 18)
 
-                // Ultra-thin playback progress indicator
-                GeometryReader { barGeo in
-                    ZStack(alignment: .leading) {
-                        Capsule().fill(.white.opacity(0.24))
-                        Capsule()
-                            .fill(.white.opacity(0.92))
-                            .frame(width: barGeo.size.width * min(1, max(0, progress)))
-                    }
-                }
+                SmoothVideoProgressBar(
+                    player: player,
+                    isActive: isActive && !userPaused,
+                    fallbackDuration: item.durationSeconds,
+                    demoProgress: item.demoVideo ? 0.35 : nil
+                )
                 .frame(height: 2.5)
                 .padding(.horizontal, 18)
                 .padding(.bottom, max(12, safeBottom + 10))
@@ -570,10 +572,7 @@ private struct VideoFeedPage: View {
     }
 
     private func loadAndPlay() {
-        guard let asset = item.asset else {
-            progress = 0.35
-            return
-        }
+        guard let asset = item.asset else { return }
         teardownPlayer()
         loadingVideo = true
         loadFailed = false
@@ -599,21 +598,14 @@ private struct VideoFeedPage: View {
                     object: playerItem,
                     queue: .main
                 ) { _ in
-                    avPlayer.seek(to: .zero)
-                    if !userPaused { avPlayer.play() }
-                }
-
-                let interval = CMTime(seconds: 0.1, preferredTimescale: 600)
-                let obs = avPlayer.addPeriodicTimeObserver(forInterval: interval, queue: .main) { currentTime in
-                    let total = playerItem.duration.seconds
-                    let cur = currentTime.seconds
-                    if total.isFinite && total > 0 && cur.isFinite {
-                        progress = cur / total
+                    avPlayer.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { finished in
+                        if finished && !userPaused {
+                            avPlayer.play()
+                        }
                     }
                 }
 
                 self.endObserver = endToken
-                self.timeObserver = obs
                 self.player = avPlayer
                 if !userPaused { avPlayer.play() }
             }
@@ -625,10 +617,6 @@ private struct VideoFeedPage: View {
             PHImageManager.default().cancelImageRequest(requestID)
             self.requestID = nil
         }
-        if let obs = timeObserver, let player {
-            player.removeTimeObserver(obs)
-        }
-        timeObserver = nil
         if let endObserver {
             NotificationCenter.default.removeObserver(endObserver)
         }
@@ -636,8 +624,145 @@ private struct VideoFeedPage: View {
         player?.pause()
         player?.replaceCurrentItem(with: nil)
         player = nil
-        progress = 0
         loadingVideo = false
+    }
+}
+
+// MARK: - 60fps Zero-Flicker CALayer Video Progress Bar
+
+private struct SmoothVideoProgressBar: UIViewRepresentable {
+    let player: AVPlayer?
+    let isActive: Bool
+    let fallbackDuration: TimeInterval
+    let demoProgress: Double?
+
+    func makeUIView(context: Context) -> ProgressBarView {
+        let view = ProgressBarView()
+        view.update(player: player, isActive: isActive, fallbackDuration: fallbackDuration, demoProgress: demoProgress)
+        return view
+    }
+
+    func updateUIView(_ uiView: ProgressBarView, context: Context) {
+        uiView.update(player: player, isActive: isActive, fallbackDuration: fallbackDuration, demoProgress: demoProgress)
+    }
+
+    static func dismantleUIView(_ uiView: ProgressBarView, coordinator: ()) {
+        uiView.stop()
+    }
+
+    final class ProgressBarView: UIView {
+        private let trackLayer = CALayer()
+        private let fillLayer = CALayer()
+        private weak var player: AVPlayer?
+        private var displayLink: CADisplayLink?
+        private var fallbackDuration: TimeInterval = 0
+        private var lastValidDuration: TimeInterval = 0
+        private var currentFraction: CGFloat = 0
+        private var demoProgress: Double?
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            isUserInteractionEnabled = false
+            backgroundColor = .clear
+
+            trackLayer.backgroundColor = UIColor.white.withAlphaComponent(0.24).cgColor
+            fillLayer.backgroundColor = UIColor.white.withAlphaComponent(0.92).cgColor
+            layer.addSublayer(trackLayer)
+            layer.addSublayer(fillLayer)
+        }
+
+        required init?(coder: NSCoder) { fatalError() }
+
+        deinit {
+            stop()
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            let radius = bounds.height / 2
+            trackLayer.frame = bounds
+            trackLayer.cornerRadius = radius
+            fillLayer.cornerRadius = radius
+            applyFillWidth(currentFraction)
+            CATransaction.commit()
+        }
+
+        func update(player: AVPlayer?, isActive: Bool, fallbackDuration: TimeInterval, demoProgress: Double?) {
+            let playerChanged = self.player !== player
+            self.player = player
+            self.fallbackDuration = fallbackDuration
+            self.demoProgress = demoProgress
+
+            if playerChanged {
+                lastValidDuration = fallbackDuration
+                currentFraction = CGFloat(demoProgress ?? 0)
+                applyFillWidth(currentFraction)
+            }
+
+            if let demoProgress, player == nil {
+                stop()
+                currentFraction = CGFloat(demoProgress)
+                applyFillWidth(currentFraction)
+                return
+            }
+
+            if isActive, player != nil {
+                start()
+            } else {
+                displayLink?.isPaused = true
+                if player == nil {
+                    stop()
+                    currentFraction = 0
+                    applyFillWidth(0)
+                }
+            }
+        }
+
+        private func start() {
+            if let displayLink {
+                displayLink.isPaused = false
+                return
+            }
+            let link = CADisplayLink(target: self, selector: #selector(tick))
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
+            link.add(to: .main, forMode: .common)
+            displayLink = link
+        }
+
+        func stop() {
+            displayLink?.invalidate()
+            displayLink = nil
+        }
+
+        @objc private func tick() {
+            guard let player else { return }
+            let itemDuration = player.currentItem?.duration.seconds ?? .nan
+            if itemDuration.isFinite && itemDuration > 0.05 {
+                lastValidDuration = itemDuration
+            }
+            let total = lastValidDuration > 0.05 ? lastValidDuration : fallbackDuration
+            guard total > 0.05 else { return }
+
+            let cur = player.currentTime().seconds
+            guard cur.isFinite && cur >= 0 else { return }
+            let fraction = CGFloat(min(1.0, max(0.0, cur / total)))
+            currentFraction = fraction
+            applyFillWidth(fraction)
+        }
+
+        private func applyFillWidth(_ fraction: CGFloat) {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            fillLayer.frame = CGRect(
+                x: 0,
+                y: 0,
+                width: bounds.width * min(1, max(0, fraction)),
+                height: bounds.height
+            )
+            CATransaction.commit()
+        }
     }
 }
 
