@@ -1,5 +1,7 @@
 import Photos
 import Foundation
+import UIKit
+import AVFoundation
 
 final class PhotoObserver: NSObject, PHPhotoLibraryChangeObserver {
     let update: @Sendable () -> Void
@@ -12,8 +14,8 @@ enum LibraryIssue: LocalizedError {
     case changed, locked
     var errorDescription: String? {
         switch self {
-        case .changed: "照片或相簿已发生变化，请刷新后重试。"
-        case .locked: "系统不允许修改此项目，请检查照片权限或相簿来源。"
+        case .changed: "照片或视频已发生变化，请刷新后重试。"
+        case .locked: "系统不允许修改此项目，请检查照片权限。"
         }
     }
 }
@@ -22,25 +24,17 @@ enum PhotoService {
     static func read() -> Snapshot {
         let options = PHFetchOptions()
         options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
-        options.predicate = NSPredicate(format: "mediaType == %d OR mediaType == %d",
-                                        PHAssetMediaType.image.rawValue, PHAssetMediaType.video.rawValue)
+        options.predicate = NSPredicate(
+            format: "mediaType == %d OR mediaType == %d",
+            PHAssetMediaType.image.rawValue,
+            PHAssetMediaType.video.rawValue
+        )
         var data = Snapshot()
         PHAsset.fetchAssets(with: options).enumerateObjects { asset, _, stop in
             if Task.isCancelled { stop.pointee = true; return }
             data.items.append(Media(id: asset.localIdentifier, date: asset.creationDate, asset: asset))
             if asset.isFavorite { data.favorites.insert(asset.localIdentifier) }
         }
-        PHAssetCollection.fetchAssetCollections(with: .album, subtype: .any, options: nil)
-            .enumerateObjects { collection, _, stop in
-                if Task.isCancelled { stop.pointee = true; return }
-                guard collection.canPerform(.addContent) else { return }
-                let results = PHAsset.fetchAssets(in: collection, options: options)
-                var members = Set<String>()
-                results.enumerateObjects { asset, _, _ in members.insert(asset.localIdentifier) }
-                data.albums.append(Album(id: collection.localIdentifier, name: collection.localizedTitle ?? "未命名",
-                                         members: members, cover: results.firstObject?.localIdentifier,
-                                         collection: collection))
-            }
         return data
     }
 
@@ -52,28 +46,6 @@ enum PhotoService {
         }
     }
 
-    static func membership(_ id: String, in album: Album, add: Bool) async throws {
-        guard let collection = album.collection, collection.canPerform(add ? .addContent : .removeContent),
-              let asset = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject
-        else { throw LibraryIssue.locked }
-        let options = PHFetchOptions()
-        options.predicate = NSPredicate(format: "localIdentifier == %@", id)
-        guard (PHAsset.fetchAssets(in: collection, options: options).count > 0) != add else {
-            throw LibraryIssue.changed
-        }
-        try await PHPhotoLibrary.shared().performChanges {
-            guard let request = PHAssetCollectionChangeRequest(for: collection) else { return }
-            if add { request.addAssets([asset] as NSArray) }
-            else { request.removeAssets([asset] as NSArray) }
-        }
-    }
-
-    static func create(_ name: String) async throws {
-        try await PHPhotoLibrary.shared().performChanges {
-            PHAssetCollectionChangeRequest.creationRequestForAssetCollection(withTitle: name)
-        }
-    }
-
     static func delete(_ ids: Set<String>) async throws {
         let assets = PHAsset.fetchAssets(withLocalIdentifiers: Array(ids), options: nil)
         guard assets.count == ids.count, assets.count > 0 else { throw LibraryIssue.changed }
@@ -82,6 +54,103 @@ enum PhotoService {
         }
         try await PHPhotoLibrary.shared().performChanges {
             PHAssetChangeRequest.deleteAssets(assets)
+        }
+    }
+
+    nonisolated static func fileSize(for asset: PHAsset) -> Int64 {
+        let resources = PHAssetResource.assetResources(for: asset)
+        let preferred: PHAssetResource? = resources.first(where: {
+            $0.type == .fullSizePhoto || $0.type == .fullSizeVideo
+        }) ?? resources.first(where: {
+            $0.type == .photo || $0.type == .video
+        }) ?? resources.first
+        guard let resource = preferred else { return 0 }
+        if let number = resource.value(forKey: "fileSize") as? NSNumber {
+            return number.int64Value
+        }
+        return 0
+    }
+
+    static func loadShareItems(for item: Media) async -> [Any] {
+        guard let asset = item.asset else {
+            let imageName = item.demoVideo ? "sample\(abs(item.id.hashValue) % 8).jpg" : "\(item.id).jpg"
+            if let image = UIImage(named: imageName) {
+                return [image]
+            }
+            return []
+        }
+
+        if item.isVideo {
+            if let url = await exportVideoURL(for: asset) {
+                return [url]
+            }
+            return []
+        } else {
+            if let image = await loadFullImage(for: asset) {
+                return [image]
+            }
+            return []
+        }
+    }
+
+    private static func loadFullImage(for asset: PHAsset) async -> UIImage? {
+        await withCheckedContinuation { continuation in
+            let options = PHImageRequestOptions()
+            options.isNetworkAccessAllowed = true
+            options.deliveryMode = .highQualityFormat
+            options.isSynchronous = false
+            var resumed = false
+            PHImageManager.default().requestImageDataAndOrientation(for: asset, options: options) { data, _, _, _ in
+                guard !resumed else { return }
+                resumed = true
+                if let data, let image = UIImage(data: data) {
+                    continuation.resume(returning: image)
+                } else {
+                    continuation.resume(returning: nil)
+                }
+            }
+        }
+    }
+
+    private static func exportVideoURL(for asset: PHAsset) async -> URL? {
+        let avAsset: AVAsset? = await withCheckedContinuation { continuation in
+            let options = PHVideoRequestOptions()
+            options.isNetworkAccessAllowed = true
+            options.deliveryMode = .highQualityFormat
+            var resumed = false
+            PHImageManager.default().requestAVAsset(forVideo: asset, options: options) { result, _, _ in
+                guard !resumed else { return }
+                resumed = true
+                continuation.resume(returning: result)
+            }
+        }
+
+        if let urlAsset = avAsset as? AVURLAsset {
+            let ext = urlAsset.url.pathExtension.isEmpty ? "mov" : urlAsset.url.pathExtension
+            let dest = FileManager.default.temporaryDirectory
+                .appendingPathComponent("FrameKeep-share-\(UUID().uuidString).\(ext)")
+            do {
+                try FileManager.default.copyItem(at: urlAsset.url, to: dest)
+                return dest
+            } catch {
+                return urlAsset.url
+            }
+        }
+
+        // Fallback via PHAssetResourceManager (e.g. slow-mo / composition)
+        let resources = PHAssetResource.assetResources(for: asset)
+        guard let resource = resources.first(where: { $0.type == .fullSizeVideo || $0.type == .video }) ?? resources.first else {
+            return nil
+        }
+        let ext = (resource.originalFilename as NSString).pathExtension
+        let dest = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FrameKeep-share-\(UUID().uuidString).\(ext.isEmpty ? "mov" : ext)")
+        let options = PHAssetResourceRequestOptions()
+        options.isNetworkAccessAllowed = true
+        return await withCheckedContinuation { continuation in
+            PHAssetResourceManager.default().writeData(for: resource, toFile: dest, options: options) { error in
+                continuation.resume(returning: error == nil ? dest : nil)
+            }
         }
     }
 }

@@ -1,0 +1,380 @@
+import SwiftUI
+import PhotosUI
+
+struct StatsView: View {
+    @Environment(Library.self) private var library
+    @State private var pendingBytes: Int64 = 0
+    @State private var showTrashSheet = false
+    @State private var confirmDeleteAll = false
+    @State private var confirmReset = false
+
+    var body: some View {
+        @Bindable var library = library
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 18) {
+                    heroCard
+                    breakdownCard
+                    pendingTrashCard
+                    preferencesCard
+                    libraryCard
+
+                    Text("所有整理仅在本机完成，不上传任何照片与视频。")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                        .padding(.top, 4)
+                        .padding(.bottom, 12)
+                }
+                .padding(.horizontal, 18)
+                .padding(.top, 8)
+                .frame(maxWidth: 680)
+                .frame(maxWidth: .infinity)
+            }
+            .background(Color(.systemGroupedBackground).ignoresSafeArea())
+            .navigationTitle("统计")
+            .navigationBarTitleDisplayMode(.large)
+            .task(id: library.bin.map(\.id)) {
+                pendingBytes = await library.totalSize(for: library.bin)
+            }
+            .sheet(isPresented: $showTrashSheet) {
+                TrashSheetView().modifier(FailureAlert())
+            }
+            .alert(
+                library.demo ? "删除全部 \(library.bin.count) 个演示项目？" : "从系统照片删除全部 \(library.bin.count) 个项目？",
+                isPresented: $confirmDeleteAll
+            ) {
+                Button("取消", role: .cancel) {}
+                Button("确认删除", role: .destructive) {
+                    let ids = Set(library.bin.map(\.id))
+                    Task { await library.commitDeletion(ids) }
+                }
+            } message: {
+                Text(library.demo ? "不会修改你的系统照片图库。" : "这会从系统图库和所有相簿中删除这些项目，可在系统「最近删除」中找回。")
+            }
+            .alert("重置已浏览记录？", isPresented: $confirmReset) {
+                Button("重置", role: .destructive) { library.resetProgress() }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("将清空已浏览标记以便重新随机回顾。待删除清单与累计已清理统计不受影响。")
+            }
+        }
+    }
+
+    // MARK: - Hero Done-List Card
+
+    private var heroCard: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            HStack {
+                Text("整理成就")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if library.demo {
+                    Text("演示模式")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 8).padding(.vertical, 3)
+                        .background(Color(.secondarySystemFill), in: Capsule())
+                } else if library.ledger.completedGroups > 0 {
+                    Text("已完成 \(library.ledger.completedGroups) 组")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                }
+            }
+
+            HStack(spacing: 0) {
+                metricBlock(
+                    value: "\(library.totalTouchedCount)",
+                    label: "已浏览"
+                )
+                Divider().frame(height: 36)
+                metricBlock(
+                    value: "\(library.ledger.totalDeletedCount)",
+                    label: "已清理"
+                )
+                Divider().frame(height: 36)
+                metricBlock(
+                    value: Formatters.byteString(library.ledger.freedBytes),
+                    label: "已释放"
+                )
+            }
+            .accessibilityIdentifier("stats.hero")
+        }
+        .padding(20)
+        .background(Color(.secondarySystemGroupedBackground), in: .rect(cornerRadius: 22, style: .continuous))
+    }
+
+    private func metricBlock(value: String, label: String) -> some View {
+        VStack(spacing: 5) {
+            Text(value)
+                .font(.system(size: 24, weight: .bold, design: .rounded))
+                .monospacedDigit()
+                .lineLimit(1)
+                .minimumScaleFactor(0.65)
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    // MARK: - Photo & Video Progress Card
+
+    private var breakdownCard: some View {
+        VStack(spacing: 16) {
+            progressRow(
+                icon: "photo",
+                title: "照片",
+                reviewed: library.reviewedPhotoCount,
+                total: library.allPhotos.count,
+                deleted: library.ledger.deletedPhotoCount
+            )
+            Divider()
+            progressRow(
+                icon: "play.rectangle",
+                title: "视频",
+                reviewed: library.reviewedVideoCount,
+                total: library.allVideos.count,
+                deleted: library.ledger.deletedVideoCount
+            )
+        }
+        .padding(20)
+        .background(Color(.secondarySystemGroupedBackground), in: .rect(cornerRadius: 22, style: .continuous))
+    }
+
+    private func progressRow(icon: String, title: String, reviewed: Int, total: Int, deleted: Int) -> some View {
+        let ratio: Double = total > 0 ? min(1, Double(reviewed) / Double(total)) : 0
+        return VStack(spacing: 10) {
+            HStack {
+                Label(title, systemImage: icon)
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                Text("已浏览 \(reviewed) / \(total)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                if deleted > 0 {
+                    Text("· 已删 \(deleted)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                }
+            }
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color(.tertiarySystemFill))
+                    Capsule()
+                        .fill(Color.primary.opacity(0.85))
+                        .frame(width: max(ratio > 0 ? 6 : 0, geo.size.width * ratio))
+                }
+            }
+            .frame(height: 6)
+        }
+    }
+
+    // MARK: - Pending Trash Card
+
+    private var pendingTrashCard: some View {
+        let items = library.bin
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Label("待删除清单", systemImage: "trash")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(items.isEmpty ? Color.primary : Color.red)
+                Spacer()
+                if !items.isEmpty {
+                    Text("\(items.count) 项 · 约 \(Formatters.byteString(pendingBytes))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                        .accessibilityIdentifier("stats.binCount")
+                }
+            }
+
+            if items.isEmpty {
+                Text("目前没有待删除的照片或视频。")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(items.prefix(8)) { item in
+                            Thumbnail(item: item)
+                                .frame(width: 56, height: 56)
+                                .clipShape(.rect(cornerRadius: 10, style: .continuous))
+                        }
+                        if items.count > 8 {
+                            Text("+\(items.count - 8)")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 56, height: 56)
+                                .background(Color(.tertiarySystemFill), in: .rect(cornerRadius: 10, style: .continuous))
+                        }
+                    }
+                }
+
+                HStack(spacing: 10) {
+                    Button {
+                        showTrashSheet = true
+                    } label: {
+                        Text("查看与恢复")
+                            .font(.subheadline.weight(.medium))
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 44)
+                            .foregroundStyle(.primary)
+                            .background(Color(.tertiarySystemFill), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("stats.openTrash")
+
+                    Button(role: .destructive) {
+                        confirmDeleteAll = true
+                    } label: {
+                        Text("全部删除")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 44)
+                            .foregroundStyle(.white)
+                            .background(.red, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(library.busy)
+                    .accessibilityIdentifier("stats.deleteAll")
+                }
+            }
+        }
+        .padding(20)
+        .background(Color(.secondarySystemGroupedBackground), in: .rect(cornerRadius: 22, style: .continuous))
+    }
+
+    // MARK: - Preferences Card
+
+    private var preferencesCard: some View {
+        @Bindable var library = library
+        return VStack(spacing: 0) {
+            HStack {
+                Text("每组照片数量")
+                    .font(.subheadline)
+                Spacer()
+                Picker("每组照片数量", selection: $library.batchSize) {
+                    ForEach([5, 10, 15, 20], id: \.self) { count in
+                        Text("\(count) 张").tag(count)
+                    }
+                }
+                .labelsHidden()
+                .tint(.secondary)
+            }
+            .padding(.horizontal, 18).padding(.vertical, 12)
+
+            Divider().padding(.leading, 18)
+
+            HStack {
+                Text("照片整理顺序")
+                    .font(.subheadline)
+                Spacer()
+                Picker("照片整理顺序", selection: $library.photoSort) {
+                    ForEach(PhotoSortOrder.allCases) { order in
+                        Text(order.rawValue).tag(order)
+                    }
+                }
+                .labelsHidden()
+                .tint(.secondary)
+            }
+            .padding(.horizontal, 18).padding(.vertical, 12)
+
+            Divider().padding(.leading, 18)
+
+            HStack {
+                Text("视频刷看顺序")
+                    .font(.subheadline)
+                Spacer()
+                Picker("视频刷看顺序", selection: $library.videoSort) {
+                    ForEach(VideoSortOrder.allCases) { order in
+                        Text(order.rawValue).tag(order)
+                    }
+                }
+                .labelsHidden()
+                .tint(.secondary)
+            }
+            .padding(.horizontal, 18).padding(.vertical, 12)
+        }
+        .background(Color(.secondarySystemGroupedBackground), in: .rect(cornerRadius: 22, style: .continuous))
+    }
+
+    // MARK: - Library & Reset Card
+
+    private var libraryCard: some View {
+        VStack(spacing: 0) {
+            if library.demo {
+                VStack(spacing: 10) {
+                    ConnectButton()
+                    Button("重新体验演示") { library.showDemo() }
+                        .font(.subheadline.weight(.medium))
+                }
+                .padding(18)
+            } else {
+                HStack {
+                    Text("照片权限")
+                        .font(.subheadline)
+                    Spacer()
+                    Text(library.status == .limited ? "部分照片" : "完整图库")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 18).padding(.vertical, 14)
+
+                if library.status == .limited {
+                    Divider().padding(.leading, 18)
+                    Button {
+                        chooseMore()
+                    } label: {
+                        HStack {
+                            Text("更改所选照片").font(.subheadline)
+                            Spacer()
+                            Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
+                        }
+                        .padding(.horizontal, 18).padding(.vertical, 14)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Divider().padding(.leading, 18)
+                Button {
+                    Task { await library.reload() }
+                } label: {
+                    HStack {
+                        Text("刷新系统图库").font(.subheadline)
+                        Spacer()
+                        if library.loading { ProgressView().controlSize(.small) }
+                    }
+                    .padding(.horizontal, 18).padding(.vertical, 14)
+                }
+                .buttonStyle(.plain)
+            }
+
+            Divider().padding(.leading, 18)
+
+            Button(role: .destructive) {
+                confirmReset = true
+            } label: {
+                HStack {
+                    Text("重置已浏览记录")
+                        .font(.subheadline)
+                        .foregroundStyle(.red)
+                    Spacer()
+                }
+                .padding(.horizontal, 18).padding(.vertical, 14)
+            }
+            .buttonStyle(.plain)
+        }
+        .background(Color(.secondarySystemGroupedBackground), in: .rect(cornerRadius: 22, style: .continuous))
+    }
+
+    private func chooseMore() {
+        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first,
+              var controller = scene.keyWindow?.rootViewController else { return }
+        while let next = controller.presentedViewController { controller = next }
+        PHPhotoLibrary.shared().presentLimitedLibraryPicker(from: controller)
+    }
+}

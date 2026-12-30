@@ -2,107 +2,144 @@ import XCTest
 @testable import FrameKeep
 
 final class LibraryTests: XCTestCase {
-    func testSwipesRequireADominantDirectionAndThreshold() {
-        XCTAssertEqual(Swipe.resolve(x: -110, y: 3, threshold: 70), .trash)
-        XCTAssertEqual(Swipe.resolve(x: 110, y: 3, threshold: 70), .keep)
-        XCTAssertEqual(Swipe.resolve(x: 5, y: -75, threshold: 70), .skip)
-        XCTAssertNil(Swipe.resolve(x: 5, y: 121, threshold: 70))
-        XCTAssertNil(Swipe.resolve(x: -60, y: -43, threshold: 70))
-        XCTAssertNil(Swipe.resolve(x: -80, y: -80, threshold: 70))
+    func testPhotoGestureResolvesHorizontalBrowseAndUpDelete() {
+        XCTAssertEqual(PhotoGesture.resolve(x: -110, y: 4), .next)
+        XCTAssertEqual(PhotoGesture.resolve(x: 110, y: 4), .previous)
+        XCTAssertEqual(PhotoGesture.resolve(x: 5, y: -110), .delete)
+        XCTAssertNil(PhotoGesture.resolve(x: 5, y: 120))
+        XCTAssertNil(PhotoGesture.resolve(x: -40, y: -40))
+        XCTAssertNil(PhotoGesture.resolve(x: -90, y: -90))
     }
 
-    func testProgressRoundTripAndLimitedAccess() throws {
-        let before = Ledger(kept: ["A", "B"], pending: ["B", "C"])
-        let after = try JSONDecoder().decode(Ledger.self, from: JSONEncoder().encode(before))
-        XCTAssertEqual(after, before)
-        XCTAssertEqual(after.reviewed.count, 3)
-        XCTAssertEqual(after.confirmed(["A", "B", "C", "D"], accessible: ["A", "B"]), ["B"])
-        XCTAssertEqual(after.pending, ["B", "C"])
+    func testLedgerBackwardCompatibilityAndStatsRoundTrip() throws {
+        let legacyJSON = Data(#"{"kept":["A","B"],"pending":["B","C"]}"#.utf8)
+        let decodedLegacy = try JSONDecoder().decode(Ledger.self, from: legacyJSON)
+        XCTAssertEqual(decodedLegacy.kept, ["A", "B"])
+        XCTAssertEqual(decodedLegacy.pending, ["B", "C"])
+        XCTAssertEqual(decodedLegacy.photoSort, .random)
+        XCTAssertEqual(decodedLegacy.videoSort, .random)
+        XCTAssertEqual(decodedLegacy.batchSize, 10)
+        XCTAssertEqual(decodedLegacy.deletedPhotoCount, 0)
+        XCTAssertEqual(decodedLegacy.freedBytes, 0)
+
+        let full = Ledger(
+            kept: ["A", "B"],
+            pending: ["B", "C"],
+            deletedPhotoCount: 12,
+            deletedVideoCount: 3,
+            freedBytes: 42_000_000,
+            completedGroups: 5,
+            photoSort: .oldestFirst,
+            videoSort: .longestFirst,
+            batchSize: 15
+        )
+        let roundTripped = try JSONDecoder().decode(Ledger.self, from: JSONEncoder().encode(full))
+        XCTAssertEqual(roundTripped, full)
+        XCTAssertEqual(roundTripped.reviewed.count, 3)
+        XCTAssertEqual(roundTripped.totalDeletedCount, 15)
+        XCTAssertEqual(roundTripped.confirmed(["A", "B", "C", "D"], accessible: ["A", "B"]), ["B"])
     }
 
-    @MainActor func testStagingAndUndoPreserveKeptState() async {
+    @MainActor func testDefaultSortIsRandomWithThreeDistinctCoverAlbums() {
         let store = Library()
         store.showDemo()
-        await store.perform(.keep, on: "sample0")
-        await store.perform(.trash, on: "sample0")
+        XCTAssertEqual(store.photoSort, .random)
+        XCTAssertEqual(store.videoSort, .random)
+        XCTAssertEqual(store.batchSize, 10)
+        XCTAssertEqual(store.allPhotos.count, 8)
+        XCTAssertEqual(store.allVideos.count, 3)
+
+        // Photo home shows 3 random albums, each with distinct first-photo covers
+        XCTAssertEqual(store.photoPacks.count, 3)
+        let covers = store.photoPacks.compactMap { $0.itemIDs.first }
+        XCTAssertEqual(Set(covers).count, 3)
+        for pack in store.photoPacks {
+            XCTAssertEqual(pack.itemIDs.count, 8)
+        }
+    }
+
+    @MainActor func testPhotoSortModesAndPackCompletion() throws {
+        let store = Library()
+        store.showDemo()
+        store.batchSize = 5
+
+        store.photoSort = .newestFirst
+        let firstPack = try XCTUnwrap(store.photoPacks.first)
+        XCTAssertEqual(firstPack.itemIDs.first, "sample0")
+        XCTAssertEqual(firstPack.itemIDs.count, 5)
+
+        store.photoSort = .oldestFirst
+        let oldestFirstPack = try XCTUnwrap(store.photoPacks.first)
+        XCTAssertEqual(oldestFirstPack.itemIDs.first, "sample7")
+
+        store.completePack(oldestFirstPack.id)
+        XCTAssertEqual(store.ledger.completedGroups, 1)
+        XCTAssertEqual(store.ledger.kept.count, 5)
+        XCTAssertEqual(store.unreviewedPhotoCount, 3)
+    }
+
+    @MainActor func testStagingUndoAndCommitDeletionInsidePack() async throws {
+        let store = Library()
+        store.showDemo()
+        store.photoSort = .newestFirst
+        let pack = try XCTUnwrap(store.photoPacks.first)
+        let target = try XCTUnwrap(store.items(in: pack.id).first)
+
+        await store.perform(.trash, on: target.id, inPack: pack.id)
         XCTAssertEqual(store.bin.count, 1)
-        XCTAssertEqual(store.items.count, 8)
-        XCTAssertEqual(store.reviewedCount, 1)
-        await store.undo()
+        XCTAssertEqual(store.items(in: pack.id).count, 7)
+        XCTAssertEqual(store.deletedItems(in: pack.id).map(\.id), [target.id])
+
+        // Undo puts it right back into the active pack at index 0
+        let restoredID = await store.undo()
+        XCTAssertEqual(restoredID, target.id)
         XCTAssertTrue(store.bin.isEmpty)
-        XCTAssertTrue(store.ledger.kept.contains("sample0"))
-        await store.undo()
-        XCTAssertEqual(store.reviewedCount, 0)
-    }
+        XCTAssertEqual(store.items(in: pack.id).first?.id, target.id)
+        XCTAssertTrue(store.deletedItems(in: pack.id).isEmpty)
 
-    @MainActor func testOnlyConfirmedItemsAreDeleted() async {
-        let store = Library()
-        store.showDemo()
-        await store.perform(.trash, on: "sample0")
-        await store.perform(.trash, on: "sample2")
-        await store.commitDeletion(["sample0", "sample1"])
-        XCTAssertEqual(store.items.count, 8)
-        store.restore(["sample0"])
-        await store.commitDeletion(["sample2"])
-        XCTAssertEqual(store.items.count, 7)
+        // Stage again and confirm delete
+        await store.perform(.trash, on: target.id, inPack: pack.id)
+        await store.commitDeletion([target.id])
+        XCTAssertEqual(store.allPhotos.count, 7)
         XCTAssertTrue(store.bin.isEmpty)
-        XCTAssertNotNil(store.index["sample0"])
-        XCTAssertFalse(store.favorites.contains("sample2"))
-        XCTAssertFalse(store.albums.contains { $0.members.contains("sample2") })
-        XCTAssertFalse(store.canUndo)
+        XCTAssertEqual(store.ledger.deletedPhotoCount, 1)
+        XCTAssertGreaterThan(store.ledger.freedBytes, 0)
     }
 
-    @MainActor func testFileThenUndoDoesNotRemoveOriginalMembership() async throws {
+    @MainActor func testVideoSortFavoriteAndDeletion() async throws {
         let store = Library()
         store.showDemo()
-        let album = try XCTUnwrap(store.albums.first)
-        await store.perform(.file(album.id), on: "sample3")
-        XCTAssertFalse(store.canUndo)
-        await store.perform(.file(album.id), on: "sample0")
-        XCTAssertTrue(store.albums[0].members.contains("sample0"))
-        XCTAssertTrue(store.ledger.kept.contains("sample0"))
-        await store.undo()
-        XCTAssertEqual(album.members, store.albums[0].members)
-        XCTAssertTrue(store.matching(.unfiled).contains { $0.id == "sample0" })
+        store.videoSort = .longestFirst
+        XCTAssertEqual(store.videoFeed.map(\.id), ["demoVideo2", "demoVideo1", "demoVideo0"])
+
+        let firstVideo = try XCTUnwrap(store.videoFeed.first)
+        store.markVideoViewed(firstVideo.id)
+        XCTAssertEqual(store.reviewedVideoCount, 1)
+
+        await store.perform(.favorite(true), on: firstVideo.id)
+        XCTAssertTrue(store.favorites.contains(firstVideo.id))
+
+        await store.perform(.trash, on: firstVideo.id)
+        XCTAssertEqual(store.videoFeed.count, 2)
+        await store.commitDeletion([firstVideo.id])
+        XCTAssertEqual(store.ledger.deletedVideoCount, 1)
+        XCTAssertEqual(store.allVideos.count, 2)
     }
 
-    @MainActor func testFavoriteIsIndependentAndUndoable() async {
+    @MainActor func testDayLookupAndResetProgress() async throws {
         let store = Library()
         store.showDemo()
-        await store.perform(.favorite(true), on: "sample0")
-        XCTAssertEqual(store.matching(.favorites).count, 3)
-        XCTAssertEqual(store.reviewedCount, 0)
-        await store.undo()
-        XCTAssertEqual(store.matching(.favorites).count, 2)
-    }
-
-    @MainActor func testDayNeighborsAndReset() async throws {
-        let store = Library()
-        store.showDemo()
-        let first = try XCTUnwrap(store.items.first)
+        let first = try XCTUnwrap(store.index["sample0"])
         XCTAssertEqual(store.day(of: first).count, 2)
-        XCTAssertEqual(store.neighbors(of: first).first?.id, "sample1")
+
         await store.perform(.trash, on: "sample1")
         XCTAssertEqual(store.day(of: first).count, 1)
-        await store.perform(.keep, on: first.id)
+
+        let pack = try XCTUnwrap(store.photoPacks.first)
+        store.completePack(pack.id)
+        XCTAssertFalse(store.ledger.kept.isEmpty)
         store.resetProgress()
         XCTAssertTrue(store.ledger.kept.isEmpty)
         XCTAssertEqual(store.bin.count, 1)
-    }
-
-    @MainActor func testRecentScopeAndNewAlbum() async throws {
-        let store = Library()
-        store.showDemo()
-        XCTAssertEqual(store.matching(.recent).count, 3)
-        await store.create("   ")
-        XCTAssertEqual(store.albums.count, 4)
-        await store.create("  新相簿  ")
-        let first = try XCTUnwrap(store.albums.first)
-        XCTAssertEqual(first.name, "新相簿")
-        await store.perform(.file(first.id), on: "sample1")
-        XCTAssertEqual(store.albums.first?.cover, "sample1")
-        store.showDemo()
-        XCTAssertTrue(store.ledger.reviewed.isEmpty)
-        XCTAssertEqual(store.albums.count, 4)
     }
 }
