@@ -5,6 +5,7 @@ struct StatsView: View {
     @Environment(Library.self) private var library
     @State private var pendingBytes: Int64 = 0
     @State private var showTrashSheet = false
+    @State private var showBatchSizeSheet = false
     @State private var confirmDeleteAll = false
     @State private var confirmReset = false
 
@@ -38,6 +39,9 @@ struct StatsView: View {
             }
             .sheet(isPresented: $showTrashSheet) {
                 TrashSheetView().modifier(FailureAlert())
+            }
+            .sheet(isPresented: $showBatchSizeSheet) {
+                BatchSizeSheet()
             }
             .alert(
                 library.demo ? "删除全部 \(library.bin.count) 个演示项目？" : "从系统照片删除全部 \(library.bin.count) 个项目？",
@@ -253,19 +257,26 @@ struct StatsView: View {
     private var preferencesCard: some View {
         @Bindable var library = library
         return VStack(spacing: 0) {
-            HStack {
-                Text("每组照片数量")
-                    .font(.subheadline)
-                Spacer()
-                Picker("每组照片数量", selection: $library.batchSize) {
-                    ForEach([5, 10, 15, 20], id: \.self) { count in
-                        Text("\(count) 张").tag(count)
-                    }
+            Button {
+                showBatchSizeSheet = true
+            } label: {
+                HStack {
+                    Text("每组照片数量")
+                        .font(.subheadline)
+                    Spacer()
+                    Text("\(library.batchSize) 张")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.tertiary)
                 }
-                .labelsHidden()
-                .tint(.secondary)
+                .padding(.horizontal, 18).padding(.vertical, 14)
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, 18).padding(.vertical, 12)
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("stats.batchSizeButton")
 
             Divider().padding(.leading, 18)
 

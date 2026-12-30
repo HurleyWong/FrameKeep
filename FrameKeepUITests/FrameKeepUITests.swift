@@ -50,6 +50,18 @@ final class FrameKeepUITests: XCTestCase {
         pack0.swipeLeft()
         XCTAssertEqual(pack1.value as? String, "已选中")
 
+        // Custom album photo count picker (default 10 -> 15)
+        let batchSizeBtn = app.buttons["photo.batchSizeButton"]
+        XCTAssertTrue(batchSizeBtn.waitForExistence(timeout: 4))
+        XCTAssertTrue(batchSizeBtn.label.contains("10"))
+        batchSizeBtn.tap()
+        XCTAssertTrue(app.buttons["batchSize.preset.15"].waitForExistence(timeout: 4))
+        capture("BatchSizeSheet")
+        app.buttons["batchSize.preset.15"].tap()
+        app.buttons["batchSize.confirm"].tap()
+        XCTAssertTrue(batchSizeBtn.waitForExistence(timeout: 4))
+        XCTAssertTrue(batchSizeBtn.label.contains("15"), batchSizeBtn.label)
+
         // Tap center album to enter black-canvas photo browser
         pack1.tap()
         let counter = app.staticTexts["photo.counter"]
@@ -57,13 +69,30 @@ final class FrameKeepUITests: XCTestCase {
         XCTAssertEqual(counter.label, "1 / 8")
         capture("Photos-BlackCanvas")
 
+        // Direct zoom on the photo without entering any separate detail view
+        let photoCard = app.otherElements["photo.card"].firstMatch
+        XCTAssertEqual(photoCard.value as? String, "原始大小")
+        photoCard.doubleTap()
+        let zoomedPred = NSPredicate(format: "value == '已缩放'")
+        expectation(for: zoomedPred, evaluatedWith: photoCard)
+        waitForExpectations(timeout: 4)
+        capture("Photos-DirectZoom")
+        photoCard.doubleTap()
+        let resetPred = NSPredicate(format: "value == '原始大小'")
+        expectation(for: resetPred, evaluatedWith: photoCard)
+        waitForExpectations(timeout: 4)
+
         // Swiping left only advances to photo 2 without deleting
-        app.otherElements["photo.card"].firstMatch.swipeLeft()
-        XCTAssertEqual(counter.label, "2 / 8")
+        photoCard.swipeLeft()
+        let twoPred = NSPredicate(format: "label == '2 / 8'")
+        expectation(for: twoPred, evaluatedWith: counter)
+        waitForExpectations(timeout: 4)
 
         // Swiping right returns to photo 1
         app.otherElements["photo.card"].firstMatch.swipeRight()
-        XCTAssertEqual(counter.label, "1 / 8")
+        let onePred = NSPredicate(format: "label == '1 / 8'")
+        expectation(for: onePred, evaluatedWith: counter)
+        waitForExpectations(timeout: 4)
 
         // Back button returns to the 3 random albums
         app.buttons["photo.back"].tap()

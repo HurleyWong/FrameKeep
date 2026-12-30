@@ -3,6 +3,138 @@ import PhotosUI
 import AVKit
 import ImageIO
 
+@MainActor
+final class PhotoImageCache {
+    static let shared = PhotoImageCache()
+
+    private let cache = NSCache<NSString, UIImage>()
+    private let manager = PHCachingImageManager()
+
+    private init() {
+        cache.countLimit = 80
+        cache.totalCostLimit = 220 * 1024 * 1024
+        manager.allowsCachingHighQualityImages = true
+    }
+
+    private func cacheKey(id: String, bucket: Int) -> NSString {
+        "\(id)#\(bucket)" as NSString
+    }
+
+    private func bucket(for targetSize: CGSize) -> Int {
+        let maxSide = max(targetSize.width, targetSize.height)
+        if maxSide <= 600 { return 500 }
+        if maxSide <= 1800 { return 1400 }
+        return 2800
+    }
+
+    func cachedImage(for id: String, targetSize: CGSize) -> UIImage? {
+        let b = bucket(for: targetSize)
+        if let exact = cache.object(forKey: cacheKey(id: id, bucket: b)) {
+            return exact
+        }
+        // Fallback to higher resolution already cached
+        if b < 1400, let med = cache.object(forKey: cacheKey(id: id, bucket: 1400)) {
+            return med
+        }
+        if b < 2800, let high = cache.object(forKey: cacheKey(id: id, bucket: 2800)) {
+            return high
+        }
+        return nil
+    }
+
+    func store(_ image: UIImage, for id: String, targetSize: CGSize) {
+        let b = bucket(for: targetSize)
+        let cost = Int(image.size.width * image.size.height * image.scale * image.scale * 4)
+        cache.setObject(image, forKey: cacheKey(id: id, bucket: b), cost: max(1, cost))
+    }
+
+    func preheat(items: [Media], targetSize: CGSize) {
+        let assets = items.compactMap(\.asset)
+        if !assets.isEmpty {
+            let options = PHImageRequestOptions()
+            options.isNetworkAccessAllowed = true
+            options.deliveryMode = .highQualityFormat
+            options.resizeMode = .fast
+            manager.startCachingImages(
+                for: assets,
+                targetSize: targetSize,
+                contentMode: .aspectFit,
+                options: options
+            )
+        }
+        for item in items.prefix(24) {
+            if cachedImage(for: item.id, targetSize: targetSize) != nil { continue }
+            loadImage(for: item, targetSize: targetSize, contentMode: .aspectFit) { _, _ in }
+        }
+    }
+
+    func stopPreheating(items: [Media], targetSize: CGSize) {
+        let assets = items.compactMap(\.asset)
+        guard !assets.isEmpty else { return }
+        let options = PHImageRequestOptions()
+        options.isNetworkAccessAllowed = true
+        options.deliveryMode = .highQualityFormat
+        options.resizeMode = .fast
+        manager.stopCachingImages(
+            for: assets,
+            targetSize: targetSize,
+            contentMode: .aspectFit,
+            options: options
+        )
+    }
+
+    @discardableResult
+    func loadImage(
+        for item: Media,
+        targetSize: CGSize,
+        contentMode: PHImageContentMode = .aspectFit,
+        completion: @escaping @MainActor (UIImage?, Bool) -> Void
+    ) -> PHImageRequestID? {
+        if let hit = cachedImage(for: item.id, targetSize: targetSize) {
+            completion(hit, false)
+            return nil
+        }
+        guard let asset = item.asset else {
+            let name = item.demoVideo ? "sample\(abs(item.id.hashValue) % 8).jpg" : item.id + ".jpg"
+            let img = UIImage(named: name)
+            if let img { store(img, for: item.id, targetSize: targetSize) }
+            completion(img, false)
+            return nil
+        }
+
+        let options = PHImageRequestOptions()
+        options.isNetworkAccessAllowed = true
+        options.deliveryMode = .opportunistic
+        options.resizeMode = .fast
+        let id = item.id
+
+        return manager.requestImage(
+            for: asset,
+            targetSize: targetSize,
+            contentMode: contentMode,
+            options: options
+        ) { [weak self] result, info in
+            let cancelled = (info?[PHImageCancelledKey] as? Bool) == true
+            guard !cancelled else { return }
+            let isDegraded = (info?[PHImageResultIsDegradedKey] as? Bool) == true
+            Task { @MainActor in
+                if let result {
+                    if !isDegraded {
+                        self?.store(result, for: id, targetSize: targetSize)
+                    }
+                    completion(result, isDegraded)
+                } else if !isDegraded {
+                    completion(nil, false)
+                }
+            }
+        }
+    }
+
+    func cancel(_ requestID: PHImageRequestID) {
+        manager.cancelImageRequest(requestID)
+    }
+}
+
 extension View {
     @ViewBuilder
     func floating<S: Shape>(_ shape: S, onImage: Bool = false) -> some View {
@@ -87,7 +219,6 @@ struct Picture: View {
                             .resizable()
                             .aspectRatio(contentMode: .fit)
                             .clipShape(.rect(cornerRadius: cornerRadius, style: .continuous))
-                            .shadow(color: .black.opacity(0.10), radius: 18, y: 10)
                             .frame(maxWidth: size.width, maxHeight: size.height)
                     } else {
                         Image(uiImage: photo)
@@ -115,35 +246,30 @@ struct Picture: View {
 
     private func cancel() {
         token = UUID()
-        if let request { PHImageManager.default().cancelImageRequest(request) }
+        if let request { PhotoImageCache.shared.cancel(request) }
         request = nil
     }
 
     private func load() {
         cancel()
         failed = false
-        photo = nil
-        guard let asset = item.asset else {
-            let name = item.demoVideo ? "sample\(abs(item.id.hashValue) % 8).jpg" : item.id + ".jpg"
-            photo = UIImage(named: name)
+        let targetSize = CGSize(width: pixels, height: pixels)
+        if let cached = PhotoImageCache.shared.cachedImage(for: item.id, targetSize: targetSize) {
+            photo = cached
             return
         }
+        photo = nil
         let expected = token
-        let options = PHImageRequestOptions()
-        options.isNetworkAccessAllowed = true
-        options.deliveryMode = .opportunistic
-        options.resizeMode = .fast
-        request = PHImageManager.default().requestImage(
-            for: asset,
-            targetSize: CGSize(width: pixels, height: pixels),
-            contentMode: fit ? .aspectFit : .aspectFill,
-            options: options
-        ) { result, info in
-            let done = (info?[PHImageResultIsDegradedKey] as? Bool) != true
-            Task { @MainActor in
-                guard expected == token else { return }
-                if let result { photo = result }
-                else if done { failed = true }
+        request = PhotoImageCache.shared.loadImage(
+            for: item,
+            targetSize: targetSize,
+            contentMode: fit ? .aspectFit : .aspectFill
+        ) { result, isDegraded in
+            guard expected == token else { return }
+            if let result {
+                photo = result
+            } else if !isDegraded {
+                failed = true
             }
         }
     }
@@ -179,6 +305,158 @@ struct ActivityShareSheet: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+
+struct BatchSizeSheet: View {
+    @Environment(Library.self) private var library
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var draftCount: Int = 10
+    @State private var textValue: String = "10"
+    @FocusState private var fieldFocused: Bool
+
+    private let presets = [5, 10, 15, 20, 30, 50]
+
+    var body: some View {
+        VStack(spacing: 20) {
+            HStack {
+                Label("每组照片数量", systemImage: "slider.horizontal.3")
+                    .font(.headline)
+                Spacer()
+                Text("默认 10 张")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.top, 8)
+
+            // Quick presets (QuLiu-style pill selector)
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 3), spacing: 10) {
+                ForEach(presets, id: \.self) { count in
+                    let selected = draftCount == count
+                    Button {
+                        fieldFocused = false
+                        setDraft(count)
+                    } label: {
+                        Text("\(count) 张")
+                            .font(.subheadline.weight(.semibold))
+                            .monospacedDigit()
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 42)
+                            .foregroundStyle(selected ? Color(.systemBackground) : Color.primary)
+                            .background(
+                                selected ? Color.primary : Color(.tertiarySystemFill),
+                                in: Capsule()
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("batchSize.preset.\(count)")
+                }
+            }
+
+            // Custom count stepper + numeric input (1 ~ 100)
+            HStack(spacing: 14) {
+                Text("自定义")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+
+                Spacer()
+
+                Button {
+                    fieldFocused = false
+                    setDraft(draftCount - 1)
+                } label: {
+                    Image(systemName: "minus")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(width: 36, height: 36)
+                        .background(Color(.tertiarySystemFill), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(draftCount <= 1)
+                .accessibilityIdentifier("batchSize.minus")
+
+                HStack(spacing: 4) {
+                    TextField("10", text: $textValue)
+                        .keyboardType(.numberPad)
+                        .multilineTextAlignment(.center)
+                        .font(.headline.monospacedDigit())
+                        .focused($fieldFocused)
+                        .frame(width: 52)
+                        .accessibilityIdentifier("batchSize.customField")
+                        .onChange(of: textValue) { _, newValue in
+                            let digits = newValue.filter(\.isNumber)
+                            if digits != newValue {
+                                textValue = digits
+                            }
+                            if let parsed = Int(digits) {
+                                draftCount = max(1, min(100, parsed))
+                            }
+                        }
+                    Text("张")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 12)
+                .frame(height: 38)
+                .background(Color(.tertiarySystemFill), in: Capsule())
+
+                Button {
+                    fieldFocused = false
+                    setDraft(draftCount + 1)
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(width: 36, height: 36)
+                        .background(Color(.tertiarySystemFill), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(draftCount >= 100)
+                .accessibilityIdentifier("batchSize.plus")
+            }
+
+            HStack(spacing: 12) {
+                Button {
+                    dismiss()
+                } label: {
+                    Text("取消")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 46)
+                        .foregroundStyle(.primary)
+                        .background(Color(.tertiarySystemFill), in: Capsule())
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    let finalCount = max(1, min(100, Int(textValue) ?? draftCount))
+                    library.batchSize = finalCount
+                    dismiss()
+                } label: {
+                    Text("确认")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 46)
+                        .foregroundStyle(Color(.systemBackground))
+                        .background(Color.primary, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("batchSize.confirm")
+            }
+            .padding(.top, 4)
+        }
+        .padding(.horizontal, 22)
+        .padding(.vertical, 16)
+        .presentationDetents([.height(320)])
+        .presentationDragIndicator(.visible)
+        .onAppear {
+            setDraft(library.batchSize)
+        }
+    }
+
+    private func setDraft(_ value: Int) {
+        let clamped = max(1, min(100, value))
+        draftCount = clamped
+        textValue = "\(clamped)"
+    }
 }
 
 struct DaySheetView: View {

@@ -8,6 +8,7 @@ struct PhotoHomeView: View {
     @State private var dragOffset: CGFloat = 0
     @State private var selectedPackID: UUID?
     @State private var showTrashSheet = false
+    @State private var showBatchSizeSheet = false
     @State private var selectionTrigger = 0
 
     var body: some View {
@@ -37,10 +38,12 @@ struct PhotoHomeView: View {
             } else {
                 focusedIndex = 0
             }
+            preheatCovers(packs: packs)
         }
         .onChange(of: library.packsToken) {
             dragOffset = 0
             focusedIndex = library.photoPacks.count == 3 ? 1 : 0
+            preheatCovers(packs: library.photoPacks)
         }
         .onChange(of: packs.count) { _, newCount in
             if newCount == 0 {
@@ -67,6 +70,10 @@ struct PhotoHomeView: View {
         .sheet(isPresented: $showTrashSheet) {
             TrashSheetView().modifier(FailureAlert())
         }
+        .sheet(isPresented: $showBatchSizeSheet) {
+            BatchSizeSheet()
+                .preferredColorScheme(.dark)
+        }
     }
 
     // MARK: - Minimal Top Bar
@@ -87,6 +94,13 @@ struct PhotoHomeView: View {
                         ForEach(PhotoFilter.allCases) { filter in
                             Label(filter.rawValue, systemImage: filter.symbol).tag(filter)
                         }
+                    }
+                }
+                Section {
+                    Button {
+                        showBatchSizeSheet = true
+                    } label: {
+                        Label("调整每组数量（\(library.batchSize) 张）", systemImage: "slider.horizontal.3")
                     }
                 }
             } label: {
@@ -283,11 +297,37 @@ struct PhotoHomeView: View {
                 }
             }
 
-            Text("左右切换相册 · 轻点开始整理")
-                .font(.caption)
-                .foregroundStyle(.white.opacity(0.4))
-                .padding(.bottom, 14)
+            HStack(spacing: 12) {
+                Text("左右切换相册 · 轻点开始整理")
+                    .font(.caption)
+                    .foregroundStyle(.white.opacity(0.4))
+
+                Button {
+                    selectionTrigger += 1
+                    showBatchSizeSheet = true
+                } label: {
+                    HStack(spacing: 4) {
+                        Text("每组 \(library.batchSize) 张")
+                            .monospacedDigit()
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.caption2)
+                    }
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.white.opacity(0.78))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(.white.opacity(0.11), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("photo.batchSizeButton")
+            }
+            .padding(.bottom, 14)
         }
+    }
+
+    private func preheatCovers(packs: [PhotoAlbumPack]) {
+        let covers = packs.compactMap { library.items(in: $0.id).first }
+        PhotoImageCache.shared.preheat(items: covers, targetSize: CGSize(width: 1200, height: 1200))
     }
 
     // MARK: - Empty State

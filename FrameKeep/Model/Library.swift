@@ -90,7 +90,7 @@ final class Library {
     var batchSize: Int {
         get { ledger.batchSize }
         set {
-            let clamped = max(5, min(30, newValue))
+            let clamped = max(1, min(100, newValue))
             guard ledger.batchSize != clamped else { return }
             ledger.batchSize = clamped
             persist()

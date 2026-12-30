@@ -61,6 +61,15 @@ final class LibraryTests: XCTestCase {
     @MainActor func testPhotoSortModesAndPackCompletion() throws {
         let store = Library()
         store.showDemo()
+        XCTAssertEqual(store.batchSize, 10)
+        store.batchSize = 15
+        XCTAssertEqual(store.batchSize, 15)
+        store.batchSize = 42
+        XCTAssertEqual(store.batchSize, 42)
+        store.batchSize = 0
+        XCTAssertEqual(store.batchSize, 1)
+        store.batchSize = 250
+        XCTAssertEqual(store.batchSize, 100)
         store.batchSize = 5
 
         store.photoSort = .newestFirst

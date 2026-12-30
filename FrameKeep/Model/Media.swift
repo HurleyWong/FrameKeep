@@ -248,7 +248,7 @@ struct Ledger: Codable, Equatable {
         photoSort = try c.decodeIfPresent(PhotoSortOrder.self, forKey: .photoSort) ?? .random
         videoSort = try c.decodeIfPresent(VideoSortOrder.self, forKey: .videoSort) ?? .random
         let rawBatch = try c.decodeIfPresent(Int.self, forKey: .batchSize) ?? 10
-        batchSize = max(5, min(30, rawBatch))
+        batchSize = max(1, min(100, rawBatch))
     }
 }
 

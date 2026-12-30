@@ -1,23 +1,18 @@
 import SwiftUI
 
 struct PhotoBatchView: View {
-    private enum DragAxis { case none, horizontal, verticalUp }
-
     let initialPackID: UUID
     let onClose: () -> Void
 
     @Environment(Library.self) private var library
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var activePackID: UUID
     @State private var currentIndex = 0
-    @State private var dragAxis: DragAxis = .none
-    @State private var horizontalDrag: CGFloat = 0
-    @State private var verticalDrag: CGFloat = 0
-    @State private var flyingOutID: String?
-    @State private var heartBurstID: String?
+    @State private var isZoomed = false
+    @State private var scrollTrigger = UUID()
+    @State private var deleteTrigger = UUID()
 
-    @State private var fullPhoto: Media?
+    @State private var fullViewerItem: Media?
     @State private var dayAnchor: Media?
     @State private var sharePayload: SharePayload?
     @State private var sharing = false
@@ -45,18 +40,28 @@ struct PhotoBatchView: View {
         let activePhoto: Media? = safeIndex < batch.count ? batch[safeIndex] : nil
 
         VStack(spacing: 0) {
-            topBar(batch: batch, safeIndex: safeIndex)
+            topBar(activePhoto: activePhoto)
+                .opacity(isZoomed ? 0.18 : 1)
 
             if hasActiveGroup {
-                stage(
-                    batch: batch,
-                    batchDeleted: batchDeleted,
-                    safeIndex: safeIndex,
-                    totalSlides: totalSlides
+                ZoomablePhotoPager(
+                    items: batch,
+                    currentIndex: $currentIndex,
+                    isZoomed: $isZoomed,
+                    scrollTrigger: scrollTrigger,
+                    deleteTrigger: deleteTrigger,
+                    onSwipeDelete: { item in
+                        commitSwipeDelete(item)
+                    },
+                    summaryContent: {
+                        summaryCard(keptCount: batch.count, deleted: batchDeleted)
+                    }
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                 footer(batch: batch, safeIndex: safeIndex, activePhoto: activePhoto)
+                    .opacity(isZoomed ? 0 : 1)
+                    .allowsHitTesting(!isZoomed)
             } else {
                 emptyState
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -75,17 +80,15 @@ struct PhotoBatchView: View {
         .sensoryFeedback(.selection, trigger: selectionTrigger)
         .onChange(of: activePackID) {
             currentIndex = 0
-            dragAxis = .none
-            horizontalDrag = 0
-            verticalDrag = 0
-            flyingOutID = nil
+            isZoomed = false
+            scrollTrigger = UUID()
         }
         .onChange(of: batch.count) { _, newCount in
             if currentIndex > newCount {
                 currentIndex = newCount
             }
         }
-        .fullScreenCover(item: $fullPhoto) { Viewer(item: $0) }
+        .fullScreenCover(item: $fullViewerItem) { Viewer(item: $0) }
         .sheet(item: $dayAnchor) { DaySheetView(anchor: $0) }
         .sheet(item: $sharePayload) { ActivityShareSheet(items: $0.items) }
         .sheet(isPresented: $showTrashSheet) { TrashSheetView().modifier(FailureAlert()) }
@@ -105,7 +108,7 @@ struct PhotoBatchView: View {
 
     // MARK: - Minimal Dark Top Bar
 
-    private func topBar(batch: [Media], safeIndex: Int) -> some View {
+    private func topBar(activePhoto: Media?) -> some View {
         HStack(spacing: 10) {
             Button {
                 selectionTrigger += 1
@@ -125,6 +128,25 @@ struct PhotoBatchView: View {
             .buttonStyle(.plain)
             .accessibilityIdentifier("photo.back")
             .accessibilityLabel("返回随机相册")
+
+            if let activePhoto, activePhoto.isLive || activePhoto.isAnimated {
+                Button {
+                    fullViewerItem = activePhoto
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: activePhoto.isLive ? "livephoto" : "play.circle")
+                            .font(.caption.weight(.semibold))
+                        Text(activePhoto.isLive ? "实况" : "GIF")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 11)
+                    .frame(height: 32)
+                    .floating(Capsule(), onImage: true)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(activePhoto.isLive ? "播放实况照片" : "播放动图")
+            }
 
             Spacer()
 
@@ -156,200 +178,6 @@ struct PhotoBatchView: View {
         .padding(.horizontal, 18)
         .padding(.top, 8)
         .padding(.bottom, 6)
-    }
-
-    // MARK: - Horizontal Browse + Vertical Swipe-Up Delete Stage (Pure Black Canvas)
-
-    private func stage(
-        batch: [Media],
-        batchDeleted: [Media],
-        safeIndex: Int,
-        totalSlides: Int
-    ) -> some View {
-        GeometryReader { geo in
-            let cardWidth = max(240, geo.size.width - 28)
-            let cardHeight = max(240, geo.size.height - 12)
-            let step = cardWidth + 14
-            let visibleStart = max(0, safeIndex - 1)
-            let visibleEnd = min(totalSlides - 1, safeIndex + 1)
-
-            ZStack {
-                Color.black
-
-                ForEach(visibleStart...visibleEnd, id: \.self) { idx in
-                    let isCurrent = idx == safeIndex
-                    let isSummary = idx == batch.count
-                    let baseOffset = CGFloat(idx - safeIndex) * step + horizontalDrag
-                    let distanceFactor = min(1, abs(baseOffset) / max(1, step))
-                    let cardScale = 1 - distanceFactor * 0.05
-
-                    Group {
-                        if isSummary {
-                            summaryCard(keptCount: batch.count, deleted: batchDeleted)
-                                .frame(width: cardWidth, height: cardHeight)
-                        } else {
-                            let item = batch[idx]
-                            let isFlying = flyingOutID == item.id
-                            let lift = isCurrent ? (isFlying ? -geo.size.height : verticalDrag) : 0
-                            let deleteProgress = isCurrent ? min(1, max(0, -verticalDrag / 115)) : 0
-
-                            photoCard(
-                                item: item,
-                                isCurrent: isCurrent,
-                                deleteProgress: deleteProgress
-                            )
-                            .frame(width: cardWidth, height: cardHeight)
-                            .scaleEffect(isCurrent ? (1 - deleteProgress * 0.07) : 1)
-                            .offset(y: reduceMotion ? 0 : lift)
-                            .opacity(isFlying ? 0 : (isCurrent ? (1 - deleteProgress * 0.28) : 1))
-                        }
-                    }
-                    .scaleEffect(reduceMotion ? 1 : cardScale)
-                    .opacity(1 - distanceFactor * 0.25)
-                    .offset(x: baseOffset)
-                    .zIndex(isCurrent ? 2 : 1)
-                    .accessibilityHidden(!isCurrent)
-                }
-            }
-            .frame(width: geo.size.width, height: geo.size.height)
-            .contentShape(Rectangle())
-            .simultaneousGesture(
-                DragGesture(minimumDistance: 12)
-                    .onChanged { value in
-                        guard !inFlight else { return }
-                        let tx = value.translation.width
-                        let ty = value.translation.height
-                        if dragAxis == .none {
-                            if abs(tx) >= abs(ty) {
-                                dragAxis = .horizontal
-                            } else if ty < 0 && safeIndex < batch.count {
-                                dragAxis = .verticalUp
-                            } else {
-                                return
-                            }
-                        }
-
-                        switch dragAxis {
-                        case .horizontal:
-                            let atLeftEdge = safeIndex == 0 && tx > 0
-                            let atRightEdge = safeIndex == totalSlides - 1 && tx < 0
-                            horizontalDrag = (atLeftEdge || atRightEdge) ? tx * 0.26 : tx
-                        case .verticalUp:
-                            verticalDrag = min(0, ty)
-                        case .none:
-                            break
-                        }
-                    }
-                    .onEnded { value in
-                        let axis = dragAxis
-                        dragAxis = .none
-
-                        switch axis {
-                        case .horizontal:
-                            let tx = value.translation.width
-                            let predicted = value.predictedEndTranslation.width
-                            var target = safeIndex
-                            if (tx < -55 || predicted < -cardWidth * 0.45) && safeIndex < totalSlides - 1 {
-                                target = safeIndex + 1
-                            } else if (tx > 55 || predicted > cardWidth * 0.45) && safeIndex > 0 {
-                                target = safeIndex - 1
-                            }
-                            if target != safeIndex { selectionTrigger += 1 }
-                            withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
-                                currentIndex = target
-                                horizontalDrag = 0
-                            }
-                        case .verticalUp:
-                            let ty = value.translation.height
-                            let predicted = value.predictedEndTranslation.height
-                            if safeIndex < batch.count, (-ty >= 92 || -predicted >= 190) {
-                                triggerSwipeDelete(batch[safeIndex])
-                            } else {
-                                withAnimation(.spring(response: 0.3, dampingFraction: 0.82)) {
-                                    verticalDrag = 0
-                                }
-                            }
-                        case .none:
-                            withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) {
-                                horizontalDrag = 0
-                                verticalDrag = 0
-                            }
-                        }
-                    }
-            )
-        }
-    }
-
-    private func photoCard(item: Media, isCurrent: Bool, deleteProgress: CGFloat) -> some View {
-        ZStack {
-            Color.black
-
-            Picture(item: item, pixels: 1800, fit: true, cornerRadius: 16, darkPlaceholder: true)
-
-            // Subtle media badge (only for Live / GIF)
-            if item.isLive || item.isAnimated {
-                VStack {
-                    HStack {
-                        if item.isLive {
-                            Label("实况", systemImage: "livephoto")
-                                .font(.caption2.weight(.medium))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 9).padding(.vertical, 5)
-                                .background(.black.opacity(0.55), in: Capsule())
-                        } else if item.isAnimated {
-                            Text("GIF")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 9).padding(.vertical, 5)
-                                .background(.black.opacity(0.55), in: Capsule())
-                        }
-                        Spacer()
-                    }
-                    .padding(14)
-                    Spacer()
-                }
-                .allowsHitTesting(false)
-            }
-
-            // Double-tap heart burst
-            if heartBurstID == item.id {
-                Image(systemName: "heart.fill")
-                    .font(.system(size: 72))
-                    .foregroundStyle(.white)
-                    .shadow(color: .black.opacity(0.35), radius: 12)
-                    .transition(.scale(scale: 0.5).combined(with: .opacity))
-                    .allowsHitTesting(false)
-            }
-
-            // Minimal upward-swipe deletion overlay
-            if deleteProgress > 0.14 {
-                let ready = deleteProgress >= 0.78
-                Label(ready ? "松手移入待删" : "上滑移入待删", systemImage: "trash")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
-                    .background(ready ? Color.red : Color.white.opacity(0.18), in: Capsule())
-                    .allowsHitTesting(false)
-            }
-        }
-        .contentShape(.rect(cornerRadius: 16, style: .continuous))
-        .onTapGesture(count: 2) { toggleFavorite(item, showBurst: true) }
-        .onTapGesture { fullPhoto = item }
-        .simultaneousGesture(
-            MagnifyGesture().onEnded { value in
-                if value.magnification < 0.78, item.date != nil {
-                    dayAnchor = item
-                } else if value.magnification > 1.25 {
-                    fullPhoto = item
-                }
-            }
-        )
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("照片，\(item.day) \(item.time)")
-        .accessibilityHint("左右滑动查看前后照片，向上滑动移入待删除，轻点全屏查看")
-        .accessibilityIdentifier(isCurrent ? "photo.card" : "photo.neighbor")
-        .accessibilityHidden(!isCurrent)
     }
 
     // MARK: - Group Summary Card (Slide N + 1)
@@ -477,13 +305,29 @@ struct PhotoBatchView: View {
 
     private func footer(batch: [Media], safeIndex: Int, activePhoto: Media?) -> some View {
         VStack(spacing: 12) {
-            // Minimal progress dots
-            HStack(spacing: 5) {
-                ForEach(0..<max(1, batch.count), id: \.self) { idx in
-                    Capsule()
-                        .fill(idx == safeIndex ? Color.white : Color.white.opacity(0.24))
-                        .frame(width: idx == safeIndex ? 18 : 6, height: 5)
-                        .animation(.snappy(duration: 0.22), value: safeIndex)
+            // Adaptive minimal progress indicator (dots for <= 15, sleek hairline bar for > 15)
+            Group {
+                if batch.count <= 15 {
+                    HStack(spacing: 5) {
+                        ForEach(0..<max(1, batch.count), id: \.self) { idx in
+                            Capsule()
+                                .fill(idx == safeIndex ? Color.white : Color.white.opacity(0.24))
+                                .frame(width: idx == safeIndex ? 18 : 6, height: 5)
+                                .animation(.snappy(duration: 0.22), value: safeIndex)
+                        }
+                    }
+                } else {
+                    let fraction = CGFloat(min(safeIndex + 1, batch.count)) / CGFloat(max(1, batch.count))
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(Color.white.opacity(0.20))
+                            Capsule()
+                                .fill(Color.white)
+                                .frame(width: max(12, geo.size.width * fraction))
+                                .animation(.snappy(duration: 0.22), value: safeIndex)
+                        }
+                    }
+                    .frame(width: 120, height: 4)
                 }
             }
             .padding(.top, 6)
@@ -531,7 +375,7 @@ struct PhotoBatchView: View {
                         tint: fav ? .pink : .white,
                         size: 46
                     ) {
-                        toggleFavorite(item, showBurst: false)
+                        toggleFavorite(item)
                     }
                     .accessibilityIdentifier("photo.favorite")
 
@@ -562,14 +406,15 @@ struct PhotoBatchView: View {
                         tint: .red,
                         size: 46
                     ) {
-                        triggerSwipeDelete(item)
+                        guard !inFlight, !library.busy else { return }
+                        deleteTrigger = UUID()
                     }
                     .disabled(inFlight || library.busy)
                     .accessibilityIdentifier("photo.delete")
                 }
                 .padding(.top, 2)
 
-                Text("左右滑动浏览 · 上滑删除")
+                Text("左右滑动浏览 · 双指或双击缩放 · 上滑删除")
                     .font(.caption2)
                     .foregroundStyle(.white.opacity(0.35))
                     .padding(.bottom, 8)
@@ -618,18 +463,12 @@ struct PhotoBatchView: View {
 
     // MARK: - Actions
 
-    private func triggerSwipeDelete(_ item: Media) {
+    private func commitSwipeDelete(_ item: Media) {
         guard !inFlight else { return }
         inFlight = true
         impactTrigger += 1
-        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-            flyingOutID = item.id
-        }
         Task {
-            try? await Task.sleep(for: .milliseconds(210))
             let ok = await library.perform(.trash, on: item.id, inPack: activePackID)
-            flyingOutID = nil
-            verticalDrag = 0
             inFlight = false
             if ok {
                 presentUndoToast()
@@ -637,20 +476,9 @@ struct PhotoBatchView: View {
         }
     }
 
-    private func toggleFavorite(_ item: Media, showBurst: Bool) {
+    private func toggleFavorite(_ item: Media) {
         let nextValue = !library.favorites.contains(item.id)
         selectionTrigger += 1
-        if showBurst && nextValue {
-            withAnimation(.spring(response: 0.28, dampingFraction: 0.65)) {
-                heartBurstID = item.id
-            }
-            Task {
-                try? await Task.sleep(for: .milliseconds(650))
-                if heartBurstID == item.id {
-                    withAnimation(.easeOut(duration: 0.2)) { heartBurstID = nil }
-                }
-            }
-        }
         Task { await library.perform(.favorite(nextValue), on: item.id, inPack: activePackID) }
     }
 
@@ -683,7 +511,8 @@ struct PhotoBatchView: View {
             if let restoredID = await library.undo(),
                let idx = library.items(in: activePackID).firstIndex(where: { $0.id == restoredID }) {
                 selectionTrigger += 1
-                withAnimation(.snappy) { currentIndex = idx }
+                currentIndex = idx
+                scrollTrigger = UUID()
             }
         }
     }
