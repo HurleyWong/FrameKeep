@@ -25,13 +25,33 @@ final class FrameKeepUITests: XCTestCase {
         XCTAssertTrue(app.tabBars.buttons["统计"].exists)
 
         // Photo home shows 3 random albums in horizontal fan (center = index 1)
-        XCTAssertTrue(app.buttons["photo.pack.0"].exists)
-        XCTAssertTrue(app.buttons["photo.pack.1"].exists)
-        XCTAssertTrue(app.buttons["photo.pack.2"].exists)
+        let pack0 = app.buttons["photo.pack.0"]
+        let pack1 = app.buttons["photo.pack.1"]
+        let pack2 = app.buttons["photo.pack.2"]
+        XCTAssertTrue(pack0.exists)
+        XCTAssertTrue(pack1.exists)
+        XCTAssertTrue(pack2.exists)
+        XCTAssertEqual(pack1.value as? String, "已选中")
         capture("Photos-ThreeAlbums-Fan")
 
+        // Swiping directly on the photo card switches albums instead of opening it
+        pack1.swipeLeft()
+        XCTAssertFalse(app.staticTexts["photo.counter"].exists)
+        XCTAssertEqual(pack2.value as? String, "已选中")
+
+        pack2.swipeRight()
+        XCTAssertFalse(app.staticTexts["photo.counter"].exists)
+        XCTAssertEqual(pack1.value as? String, "已选中")
+
+        pack1.swipeRight()
+        XCTAssertFalse(app.staticTexts["photo.counter"].exists)
+        XCTAssertEqual(pack0.value as? String, "已选中")
+
+        pack0.swipeLeft()
+        XCTAssertEqual(pack1.value as? String, "已选中")
+
         // Tap center album to enter black-canvas photo browser
-        app.buttons["photo.pack.1"].tap()
+        pack1.tap()
         let counter = app.staticTexts["photo.counter"]
         XCTAssertTrue(counter.waitForExistence(timeout: 5))
         XCTAssertEqual(counter.label, "1 / 8")

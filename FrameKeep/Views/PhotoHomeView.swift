@@ -195,7 +195,17 @@ struct PhotoHomeView: View {
                         let cardOpacity = max(0.45, 1.0 - absRel * 0.34)
                         let isFocused = idx == safeFocus
 
-                        Button {
+                        AlbumFanCard(
+                            cover: cover,
+                            count: photos.count,
+                            subtitle: pack.subtitle,
+                            isFocused: isFocused,
+                            width: cardW,
+                            height: cardH
+                        )
+                        .contentShape(.rect(cornerRadius: 26, style: .continuous))
+                        .onTapGesture {
+                            guard abs(dragOffset) < 6 else { return }
                             selectionTrigger += 1
                             if isFocused {
                                 selectedPackID = pack.id
@@ -204,34 +214,38 @@ struct PhotoHomeView: View {
                                     focusedIndex = idx
                                 }
                             }
-                        } label: {
-                            AlbumFanCard(
-                                cover: cover,
-                                count: photos.count,
-                                subtitle: pack.subtitle,
-                                isFocused: isFocused,
-                                width: cardW,
-                                height: cardH
-                            )
                         }
-                        .buttonStyle(FanPressStyle())
                         .scaleEffect(scale)
                         .rotationEffect(.degrees(angle), anchor: .bottom)
                         .offset(x: xOffset, y: yOffset)
                         .opacity(cardOpacity)
                         .zIndex(10 - Double(absRel) * 5)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityAddTraits(.isButton)
                         .accessibilityIdentifier("photo.pack.\(idx)")
                         .accessibilityLabel("随机相册 \(idx + 1)，共 \(photos.count) 张照片")
-                        .accessibilityHint(isFocused ? "轻点进入整理" : "轻点切换到中间")
+                        .accessibilityValue(isFocused ? "已选中" : "未选中")
+                        .accessibilityHint(isFocused ? "轻点进入整理，左右滑动切换相册" : "轻点切换到中间")
+                        .accessibilityAction {
+                            selectionTrigger += 1
+                            if isFocused {
+                                selectedPackID = pack.id
+                            } else {
+                                withAnimation(.spring(response: 0.34, dampingFraction: 0.84)) {
+                                    focusedIndex = idx
+                                }
+                            }
+                        }
                     }
                 }
             }
             .frame(width: w, height: h)
             .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 14)
+            .highPriorityGesture(
+                DragGesture(minimumDistance: 10)
                     .onChanged { value in
                         let tx = value.translation.width
+                        guard abs(tx) >= abs(value.translation.height) * 0.7 || abs(dragOffset) > 0 else { return }
                         let atLeftEdge = safeFocus == 0 && tx > 0
                         let atRightEdge = safeFocus == packs.count - 1 && tx < 0
                         dragOffset = (atLeftEdge || atRightEdge) ? tx * 0.25 : tx
@@ -240,9 +254,9 @@ struct PhotoHomeView: View {
                         let tx = value.translation.width
                         let predicted = value.predictedEndTranslation.width
                         var target = safeFocus
-                        if (tx < -50 || predicted < -cardW * 0.45) && safeFocus < packs.count - 1 {
+                        if (tx < -45 || predicted < -cardW * 0.4) && safeFocus < packs.count - 1 {
                             target = safeFocus + 1
-                        } else if (tx > 50 || predicted > cardW * 0.45) && safeFocus > 0 {
+                        } else if (tx > 45 || predicted > cardW * 0.4) && safeFocus > 0 {
                             target = safeFocus - 1
                         }
                         if target != safeFocus { selectionTrigger += 1 }
@@ -380,13 +394,5 @@ private struct AlbumFanCard: View {
                 .stroke(.white.opacity(isFocused ? 0.18 : 0.08), lineWidth: 0.8)
         )
         .shadow(color: .black.opacity(isFocused ? 0.65 : 0.40), radius: isFocused ? 26 : 14, y: 14)
-    }
-}
-
-private struct FanPressStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .scaleEffect(configuration.isPressed ? 0.97 : 1.0)
-            .animation(.spring(response: 0.24, dampingFraction: 0.8), value: configuration.isPressed)
     }
 }
