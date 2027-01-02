@@ -1,4 +1,7 @@
 import XCTest
+import CoreLocation
+import ImageIO
+import UniformTypeIdentifiers
 @testable import FrameKeep
 
 final class LibraryTests: XCTestCase {
@@ -21,6 +24,7 @@ final class LibraryTests: XCTestCase {
         XCTAssertEqual(decodedLegacy.batchSize, 10)
         XCTAssertEqual(decodedLegacy.deletedPhotoCount, 0)
         XCTAssertEqual(decodedLegacy.freedBytes, 0)
+        XCTAssertFalse(decodedLegacy.hasConfirmedDeletionOnce)
 
         let full = Ledger(
             kept: ["A", "B"],
@@ -31,7 +35,8 @@ final class LibraryTests: XCTestCase {
             completedGroups: 5,
             photoSort: .oldestFirst,
             videoSort: .longestFirst,
-            batchSize: 15
+            batchSize: 15,
+            hasConfirmedDeletionOnce: true
         )
         let roundTripped = try JSONDecoder().decode(Ledger.self, from: JSONEncoder().encode(full))
         XCTAssertEqual(roundTripped, full)
@@ -150,5 +155,89 @@ final class LibraryTests: XCTestCase {
         store.resetProgress()
         XCTAssertTrue(store.ledger.kept.isEmpty)
         XCTAssertEqual(store.bin.count, 1)
+    }
+
+    @MainActor func testOneTimeDeletionPromptFlag() async throws {
+        let store = Library()
+        store.showDemo()
+        XCTAssertTrue(store.needsFirstDeletionPrompt)
+
+        store.markFirstDeletionConfirmed()
+        XCTAssertFalse(store.needsFirstDeletionPrompt)
+        XCTAssertTrue(store.ledger.hasConfirmedDeletionOnce)
+
+        // Fresh store also flips flag on direct commitDeletion
+        let store2 = Library()
+        store2.showDemo()
+        XCTAssertTrue(store2.needsFirstDeletionPrompt)
+        await store2.perform(.trash, on: "sample0")
+        await store2.commitDeletion(["sample0"])
+        XCTAssertFalse(store2.needsFirstDeletionPrompt)
+    }
+
+    @MainActor func testDynamicMediaLocationAndGifSequenceDecoding() throws {
+        let store = Library()
+        store.showDemo()
+
+        let staticPhoto = try XCTUnwrap(store.index["sample0"])
+        XCTAssertFalse(staticPhoto.isDynamic)
+        XCTAssertNotNil(staticPhoto.location)
+        XCTAssertEqual(LocationResolver.shared.cachedShortName(for: staticPhoto), "浙江省杭州市 · 西湖区")
+
+        let gifPhoto = try XCTUnwrap(store.index["sample1"])
+        XCTAssertTrue(gifPhoto.isAnimated)
+        XCTAssertTrue(gifPhoto.isDynamic)
+        XCTAssertFalse(gifPhoto.isLive)
+
+        let coordText = LocationResolver.coordinateString(CLLocationCoordinate2D(latitude: 30.2429, longitude: 120.1487))
+        XCTAssertEqual(coordText, "30.2429° N, 120.1487° E")
+
+        // Synthesize a 5-frame real GIF in memory and verify full + subsampled decoding
+        let gifData = try makeSyntheticGIF(frameCount: 5, delayPerFrame: 0.12)
+        let sequence = try XCTUnwrap(AnimatedSequence.decode(from: gifData))
+        XCTAssertEqual(sequence.frames.count, 5)
+        XCTAssertEqual(sequence.keyTimes.count, 5)
+        XCTAssertEqual(sequence.duration, 0.60, accuracy: 0.05)
+
+        let subsampled = try XCTUnwrap(AnimatedSequence.decode(from: gifData, maxFrames: 2))
+        XCTAssertLessThanOrEqual(subsampled.frames.count, 3)
+        XCTAssertGreaterThanOrEqual(subsampled.frames.count, 2)
+        XCTAssertEqual(subsampled.duration, 0.60, accuracy: 0.05)
+    }
+
+    private func makeSyntheticGIF(frameCount: Int, delayPerFrame: Double) throws -> Data {
+        let data = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(data as CFMutableData, UTType.gif.identifier as CFString, frameCount, nil) else {
+            throw XCTSkip("Could not create GIF destination")
+        }
+        let gifProps = [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFLoopCount: 0]] as CFDictionary
+        CGImageDestinationSetProperties(dest, gifProps)
+
+        let frameProps = [
+            kCGImagePropertyGIFDictionary: [
+                kCGImagePropertyGIFUnclampedDelayTime: delayPerFrame,
+                kCGImagePropertyGIFDelayTime: delayPerFrame
+            ]
+        ] as CFDictionary
+
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        for i in 0..<frameCount {
+            guard let ctx = CGContext(
+                data: nil,
+                width: 16,
+                height: 16,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { continue }
+            ctx.setFillColor(red: CGFloat(i) / CGFloat(max(1, frameCount)), green: 0.4, blue: 0.8, alpha: 1)
+            ctx.fill(CGRect(x: 0, y: 0, width: 16, height: 16))
+            if let img = ctx.makeImage() {
+                CGImageDestinationAddImage(dest, img, frameProps)
+            }
+        }
+        XCTAssertTrue(CGImageDestinationFinalize(dest))
+        return data as Data
     }
 }

@@ -1,33 +1,55 @@
 import Foundation
 import Photos
 import CoreGraphics
+import CoreLocation
 
 struct Media: Identifiable, Hashable {
     let id: String
     let date: Date?
     let asset: PHAsset?
     let demoVideo: Bool
+    let demoAnimated: Bool
     let demoSize: Int64
     let demoDuration: TimeInterval
+    let demoLocation: CLLocation?
+    let demoPlaceName: String?
 
-    init(id: String, date: Date?, asset: PHAsset?, demoVideo: Bool = false, demoSize: Int64 = 0, demoDuration: TimeInterval = 0) {
+    init(
+        id: String,
+        date: Date?,
+        asset: PHAsset?,
+        demoVideo: Bool = false,
+        demoAnimated: Bool = false,
+        demoSize: Int64 = 0,
+        demoDuration: TimeInterval = 0,
+        demoLocation: CLLocation? = nil,
+        demoPlaceName: String? = nil
+    ) {
         self.id = id
         self.date = date
         self.asset = asset
         self.demoVideo = demoVideo
+        self.demoAnimated = demoAnimated
         self.demoSize = demoSize
         self.demoDuration = demoDuration
+        self.demoLocation = demoLocation
+        self.demoPlaceName = demoPlaceName
     }
 
     var isVideo: Bool { demoVideo || asset?.mediaType == .video }
     var isScreenshot: Bool { asset?.mediaSubtypes.contains(.photoScreenshot) == true }
-    var isLive: Bool { asset?.mediaSubtypes.contains(.photoLive) == true }
-    var isAnimated: Bool { asset?.playbackStyle == .imageAnimated }
-    var durationSeconds: TimeInterval { asset?.duration ?? demoDuration }
-    var pixelCount: Int {
-        guard let asset else { return 0 }
-        return asset.pixelWidth * asset.pixelHeight
+    var isLoopingVideoImage: Bool { !isVideo && asset?.playbackStyle == .videoLooping }
+    var isLive: Bool {
+        guard !isVideo && !isLoopingVideoImage else { return false }
+        return asset?.playbackStyle == .livePhoto || asset?.mediaSubtypes.contains(.photoLive) == true
     }
+    var isAnimated: Bool { demoAnimated || (!isVideo && asset?.playbackStyle == .imageAnimated) }
+    var isDynamic: Bool { isLive || isAnimated || isLoopingVideoImage }
+    var location: CLLocation? { asset?.location ?? demoLocation }
+    var durationSeconds: TimeInterval { asset?.duration ?? demoDuration }
+    var pixelWidth: Int { asset?.pixelWidth ?? 0 }
+    var pixelHeight: Int { asset?.pixelHeight ?? 0 }
+    var pixelCount: Int { pixelWidth * pixelHeight }
     var aspectRatio: CGFloat {
         guard let asset, asset.pixelHeight > 0 else { return 3.0 / 4.0 }
         return CGFloat(asset.pixelWidth) / CGFloat(asset.pixelHeight)
@@ -63,24 +85,47 @@ struct Snapshot {
     static func samples(now: Date = .now) -> Snapshot {
         var result = Snapshot()
         let calendar = Calendar.current
+        let demoPlaces: [(CLLocation?, String?)] = [
+            (CLLocation(coordinate: CLLocationCoordinate2D(latitude: 30.2429, longitude: 120.1487), altitude: 18, horizontalAccuracy: 10, verticalAccuracy: 10, timestamp: now), "浙江省杭州市 · 西湖区"),
+            (CLLocation(coordinate: CLLocationCoordinate2D(latitude: 31.2304, longitude: 121.4737), altitude: 12, horizontalAccuracy: 10, verticalAccuracy: 10, timestamp: now), "上海市 · 黄浦区"),
+            (CLLocation(coordinate: CLLocationCoordinate2D(latitude: 39.9042, longitude: 116.4074), altitude: 44, horizontalAccuracy: 10, verticalAccuracy: 10, timestamp: now), "北京市 · 东城区"),
+            (CLLocation(coordinate: CLLocationCoordinate2D(latitude: 25.5180, longitude: 119.7900), altitude: 8, horizontalAccuracy: 10, verticalAccuracy: 10, timestamp: now), "福建省福州市 · 平潭县"),
+            (CLLocation(coordinate: CLLocationCoordinate2D(latitude: 40.0359, longitude: 94.8091), altitude: 1346, horizontalAccuracy: 10, verticalAccuracy: 10, timestamp: now), "甘肃省酒泉市 · 敦煌市"),
+            (CLLocation(coordinate: CLLocationCoordinate2D(latitude: 22.5431, longitude: 114.0579), altitude: 15, horizontalAccuracy: 10, verticalAccuracy: 10, timestamp: now), "广东省深圳市 · 福田区"),
+            (CLLocation(coordinate: CLLocationCoordinate2D(latitude: 30.5728, longitude: 104.0668), altitude: 500, horizontalAccuracy: 10, verticalAccuracy: 10, timestamp: now), "四川省成都市 · 锦江区"),
+            (CLLocation(coordinate: CLLocationCoordinate2D(latitude: 26.8721, longitude: 100.2299), altitude: 2418, horizontalAccuracy: 10, verticalAccuracy: 10, timestamp: now), "云南省丽江市 · 古城区")
+        ]
         // 8 sample photos (demo images sample0..sample7)
         for (i, days) in [0, 0, 12, 45, 45, 91, 170, 365].enumerated() {
             let yearAgo = calendar.date(byAdding: .year, value: -1, to: now)
             let date = i == 7 ? yearAgo : calendar.date(byAdding: .day, value: -days, to: now)
             let time = date.flatMap { calendar.date(bySettingHour: 17 - i, minute: 24, second: 0, of: $0) }
-            result.items.append(Media(id: "sample\(i)", date: time, asset: nil, demoVideo: false, demoSize: Int64(2_400_000 + i * 350_000)))
+            let place = demoPlaces[i % demoPlaces.count]
+            result.items.append(Media(
+                id: "sample\(i)",
+                date: time,
+                asset: nil,
+                demoVideo: false,
+                demoAnimated: i == 1,
+                demoSize: Int64(2_400_000 + i * 350_000),
+                demoLocation: place.0,
+                demoPlaceName: place.1
+            ))
         }
         // 3 demo videos using sample artwork as preview backdrop in demo mode
         for (i, days) in [3, 28, 120].enumerated() {
             let date = calendar.date(byAdding: .day, value: -days, to: now)
             let time = date.flatMap { calendar.date(bySettingHour: 19 - i, minute: 10, second: 0, of: $0) }
+            let place = demoPlaces[(i + 3) % demoPlaces.count]
             result.items.append(Media(
                 id: "demoVideo\(i)",
                 date: time,
                 asset: nil,
                 demoVideo: true,
                 demoSize: Int64(18_500_000 + i * 9_200_000),
-                demoDuration: TimeInterval(14 + i * 19)
+                demoDuration: TimeInterval(14 + i * 19),
+                demoLocation: place.0,
+                demoPlaceName: place.1
             ))
         }
         result.favorites = ["sample2", "sample7", "demoVideo0"]
@@ -185,6 +230,7 @@ struct Ledger: Codable, Equatable {
     var photoSort: PhotoSortOrder = .random
     var videoSort: VideoSortOrder = .random
     var batchSize: Int = 10
+    var hasConfirmedDeletionOnce: Bool = false
 
     var reviewed: Set<String> { kept.union(pending) }
     var totalDeletedCount: Int { deletedPhotoCount + deletedVideoCount }
@@ -220,7 +266,8 @@ struct Ledger: Codable, Equatable {
         completedGroups: Int = 0,
         photoSort: PhotoSortOrder = .random,
         videoSort: VideoSortOrder = .random,
-        batchSize: Int = 10
+        batchSize: Int = 10,
+        hasConfirmedDeletionOnce: Bool = false
     ) {
         self.kept = kept
         self.pending = pending
@@ -231,10 +278,11 @@ struct Ledger: Codable, Equatable {
         self.photoSort = photoSort
         self.videoSort = videoSort
         self.batchSize = batchSize
+        self.hasConfirmedDeletionOnce = hasConfirmedDeletionOnce
     }
 
     enum CodingKeys: String, CodingKey {
-        case kept, pending, deletedPhotoCount, deletedVideoCount, freedBytes, completedGroups, photoSort, videoSort, batchSize
+        case kept, pending, deletedPhotoCount, deletedVideoCount, freedBytes, completedGroups, photoSort, videoSort, batchSize, hasConfirmedDeletionOnce
     }
 
     init(from decoder: Decoder) throws {
@@ -249,6 +297,7 @@ struct Ledger: Codable, Equatable {
         videoSort = try c.decodeIfPresent(VideoSortOrder.self, forKey: .videoSort) ?? .random
         let rawBatch = try c.decodeIfPresent(Int.self, forKey: .batchSize) ?? 10
         batchSize = max(1, min(100, rawBatch))
+        hasConfirmedDeletionOnce = try c.decodeIfPresent(Bool.self, forKey: .hasConfirmedDeletionOnce) ?? false
     }
 }
 

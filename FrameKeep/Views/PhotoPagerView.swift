@@ -7,15 +7,16 @@ import AVFoundation
 import UIKit
 
 /// Native 120fps horizontal paging photo browser with direct pinch/double-tap zoom,
-/// inline long-press Live Photo playback, and smooth upward-swipe deletion (iOS & iPadOS).
+/// unified inline long-press playback for Live Photos & GIF/animated images,
+/// and smooth upward-swipe deletion (iOS & iPadOS).
 struct ZoomablePhotoPager<SummaryContent: View>: UIViewControllerRepresentable {
     let items: [Media]
     @Binding var currentIndex: Int
     @Binding var isZoomed: Bool
-    @Binding var isPlayingLive: Bool
+    @Binding var isPlayingDynamic: Bool
     let scrollTrigger: UUID
     let deleteTrigger: UUID
-    let livePlayTrigger: UUID
+    let dynamicPlayTrigger: UUID
     let onSwipeDelete: (Media) -> Void
     let summaryContent: () -> SummaryContent
 
@@ -32,28 +33,34 @@ struct ZoomablePhotoPager<SummaryContent: View>: UIViewControllerRepresentable {
             targetIndex: currentIndex,
             scrollTrigger: scrollTrigger,
             deleteTrigger: deleteTrigger,
-            livePlayTrigger: livePlayTrigger,
+            dynamicPlayTrigger: dynamicPlayTrigger,
             summaryRootView: summaryContent()
         )
     }
 
     private func wireCallbacks(on controller: PhotoPagerViewController<SummaryContent>) {
         controller.onIndexChanged = { newIndex in
-            if currentIndex != newIndex {
-                currentIndex = newIndex
-            }
-        }
-        controller.onZoomStateChanged = { zoomed in
-            if isZoomed != zoomed {
-                withAnimation(.easeInOut(duration: 0.18)) {
-                    isZoomed = zoomed
+            DispatchQueue.main.async {
+                if currentIndex != newIndex {
+                    currentIndex = newIndex
                 }
             }
         }
-        controller.onLivePlaybackChanged = { playing in
-            if isPlayingLive != playing {
-                withAnimation(.easeInOut(duration: 0.16)) {
-                    isPlayingLive = playing
+        controller.onZoomStateChanged = { zoomed in
+            DispatchQueue.main.async {
+                if isZoomed != zoomed {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        isZoomed = zoomed
+                    }
+                }
+            }
+        }
+        controller.onDynamicPlaybackChanged = { playing in
+            DispatchQueue.main.async {
+                if isPlayingDynamic != playing {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        isPlayingDynamic = playing
+                    }
                 }
             }
         }
@@ -75,14 +82,14 @@ final class PhotoPagerViewController<SummaryContent: View>: UIViewController, UI
     private var currentIndex: Int = 0
     private var lastScrollTrigger = UUID()
     private var lastDeleteTrigger = UUID()
-    private var lastLivePlayTrigger = UUID()
+    private var lastDynamicPlayTrigger = UUID()
     private var lastLaidOutSize: CGSize = .zero
     private var isAdjustingLayout = false
     private var preheatedIDs: [String] = []
 
     var onIndexChanged: ((Int) -> Void)?
     var onZoomStateChanged: ((Bool) -> Void)?
-    var onLivePlaybackChanged: ((Bool) -> Void)?
+    var onDynamicPlaybackChanged: ((Bool) -> Void)?
     var onSwipeDelete: ((Media) -> Void)?
 
     private var totalPages: Int {
@@ -106,7 +113,7 @@ final class PhotoPagerViewController<SummaryContent: View>: UIViewController, UI
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
-        stopAllLivePlayback()
+        stopAllDynamicPlayback()
     }
 
     override func viewDidLayoutSubviews() {
@@ -124,7 +131,7 @@ final class PhotoPagerViewController<SummaryContent: View>: UIViewController, UI
         targetIndex: Int,
         scrollTrigger: UUID,
         deleteTrigger: UUID,
-        livePlayTrigger: UUID,
+        dynamicPlayTrigger: UUID,
         summaryRootView: SummaryContent
     ) {
         let oldIDs = items.map(\.id)
@@ -162,23 +169,27 @@ final class PhotoPagerViewController<SummaryContent: View>: UIViewController, UI
             lastDeleteTrigger = deleteTrigger
             if currentIndex < items.count,
                let activePage = mountedPages[items[currentIndex].id] {
-                activePage.animateProgrammaticDelete()
+                DispatchQueue.main.async {
+                    activePage.animateProgrammaticDelete()
+                }
                 return
             }
         }
 
-        if livePlayTrigger != lastLivePlayTrigger {
-            lastLivePlayTrigger = livePlayTrigger
+        if dynamicPlayTrigger != lastDynamicPlayTrigger {
+            lastDynamicPlayTrigger = dynamicPlayTrigger
             if currentIndex < items.count,
                let activePage = mountedPages[items[currentIndex].id] {
-                activePage.toggleInlineLivePlayback()
+                DispatchQueue.main.async {
+                    activePage.toggleInlineDynamicPlayback()
+                }
             }
         }
 
         let explicitScroll = scrollTrigger != lastScrollTrigger
         if explicitScroll {
             lastScrollTrigger = scrollTrigger
-            stopAllLivePlayback()
+            stopAllDynamicPlayback()
             currentIndex = clampedTarget
             layoutAllPages(keepIndex: clampedTarget, animated: true)
             updateActiveAccessibility()
@@ -190,7 +201,7 @@ final class PhotoPagerViewController<SummaryContent: View>: UIViewController, UI
             layoutAllPages(keepIndex: clampedTarget, animated: false)
             updateActiveAccessibility()
         } else if clampedTarget != currentIndex && !pagingScrollView.isTracking && !pagingScrollView.isDecelerating {
-            stopAllLivePlayback()
+            stopAllDynamicPlayback()
             currentIndex = clampedTarget
             layoutAllPages(keepIndex: clampedTarget, animated: true)
             updateActiveAccessibility()
@@ -200,11 +211,11 @@ final class PhotoPagerViewController<SummaryContent: View>: UIViewController, UI
         }
     }
 
-    private func stopAllLivePlayback() {
+    private func stopAllDynamicPlayback() {
         for page in mountedPages.values {
-            page.stopLivePlayback()
+            page.stopDynamicPlayback()
         }
-        onLivePlaybackChanged?(false)
+        onDynamicPlaybackChanged?(false)
     }
 
     private func displayTargetSize() -> CGSize {
@@ -299,8 +310,8 @@ final class PhotoPagerViewController<SummaryContent: View>: UIViewController, UI
                     page.onZoomChanged = { [weak self] zoomed in
                         self?.onZoomStateChanged?(zoomed)
                     }
-                    page.onLivePlaybackChanged = { [weak self] playing in
-                        self?.onLivePlaybackChanged?(playing)
+                    page.onDynamicPlaybackChanged = { [weak self] playing in
+                        self?.onDynamicPlaybackChanged?(playing)
                     }
                     page.onSwipeDelete = { [weak self] deletedItem in
                         self?.onSwipeDelete?(deletedItem)
@@ -337,14 +348,14 @@ final class PhotoPagerViewController<SummaryContent: View>: UIViewController, UI
         if clamped != currentIndex {
             if items.indices.contains(currentIndex) {
                 let previousPage = mountedPages[items[currentIndex].id]
-                previousPage?.stopLivePlayback()
+                previousPage?.stopDynamicPlayback()
                 previousPage?.resetZoom(animated: false)
             }
             currentIndex = clamped
             ensureVisiblePagesMounted()
             updateActiveAccessibility()
             onZoomStateChanged?(false)
-            onLivePlaybackChanged?(false)
+            onDynamicPlaybackChanged?(false)
             onIndexChanged?(clamped)
         }
     }
@@ -356,7 +367,7 @@ final class PhotoPagerViewController<SummaryContent: View>: UIViewController, UI
     }
 }
 
-// MARK: - Individual 120fps Zoomable Photo Page + Inline Long-Press Live Photo + Upward Swipe Delete
+// MARK: - Individual 120fps Zoomable Photo Page + Unified Long-Press Playback (Live Photo & GIF/WebP/APNG) + Upward Delete
 
 @MainActor
 final class ZoomablePhotoPageView: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegate, PHLivePhotoViewDelegate {
@@ -364,6 +375,8 @@ final class ZoomablePhotoPageView: UIView, UIScrollViewDelegate, UIGestureRecogn
     private let mediaContainerView = UIView()
     private let imageView = UIImageView()
     private var livePhotoView: PHLivePhotoView?
+    private var animatedView: AnimatedSequenceLayerView?
+    private var loopingVideoView: LoopingVideoOverlayView?
     private let spinner = UIActivityIndicatorView(style: .medium)
     private let deleteBadge = UIView()
     private let deleteLabel = UILabel()
@@ -372,12 +385,14 @@ final class ZoomablePhotoPageView: UIView, UIScrollViewDelegate, UIGestureRecogn
     private var item: Media?
     private var targetSize: CGSize = CGSize(width: 1400, height: 1400)
     private var requestID: PHImageRequestID?
-    private var liveRequestID: PHImageRequestID?
+    private var dynamicRequestID: PHImageRequestID?
     private var loadedLivePhoto: PHLivePhoto?
+    private var loadedAnimatedSequence: AnimatedSequence?
+    private var loadedLoopingItem: AVPlayerItem?
     private var highResRequested = false
     private var isZoomedState = false
-    private var isLivePlaying = false
-    private var pendingLivePlay = false
+    private var isDynamicPlaying = false
+    private var pendingDynamicPlay = false
     private var isCurrent = false
     private var isAnimatingDeletion = false
     private var lastBoundsSize: CGSize = .zero
@@ -388,8 +403,8 @@ final class ZoomablePhotoPageView: UIView, UIScrollViewDelegate, UIGestureRecogn
         return tap
     }()
 
-    private lazy var liveLongPressGesture: UILongPressGestureRecognizer = {
-        let press = UILongPressGestureRecognizer(target: self, action: #selector(handleLiveLongPress(_:)))
+    private lazy var dynamicLongPressGesture: UILongPressGestureRecognizer = {
+        let press = UILongPressGestureRecognizer(target: self, action: #selector(handleDynamicLongPress(_:)))
         press.minimumPressDuration = 0.22
         press.allowableMovement = 20
         press.cancelsTouchesInView = true
@@ -405,7 +420,7 @@ final class ZoomablePhotoPageView: UIView, UIScrollViewDelegate, UIGestureRecogn
     }()
 
     var onZoomChanged: ((Bool) -> Void)?
-    var onLivePlaybackChanged: ((Bool) -> Void)?
+    var onDynamicPlaybackChanged: ((Bool) -> Void)?
     var onSwipeDelete: ((Media) -> Void)?
 
     override init(frame: CGRect) {
@@ -452,7 +467,7 @@ final class ZoomablePhotoPageView: UIView, UIScrollViewDelegate, UIGestureRecogn
         addSubview(deleteBadge)
 
         zoomScrollView.addGestureRecognizer(doubleTapGesture)
-        zoomScrollView.addGestureRecognizer(liveLongPressGesture)
+        zoomScrollView.addGestureRecognizer(dynamicLongPressGesture)
         addGestureRecognizer(upwardPanGesture)
     }
 
@@ -487,8 +502,10 @@ final class ZoomablePhotoPageView: UIView, UIScrollViewDelegate, UIGestureRecogn
         self.highResRequested = false
         self.isAnimatingDeletion = false
         self.loadedLivePhoto = nil
-        self.pendingLivePlay = false
-        stopLivePlayback()
+        self.loadedAnimatedSequence = nil
+        self.loadedLoopingItem = nil
+        self.pendingDynamicPlay = false
+        stopDynamicPlayback()
 
         zoomScrollView.transform = .identity
         zoomScrollView.alpha = 1
@@ -516,10 +533,30 @@ final class ZoomablePhotoPageView: UIView, UIScrollViewDelegate, UIGestureRecogn
         }
 
         if item.isLive {
-            preloadLivePhoto(for: item)
+            animatedView?.alpha = 0
+            animatedView?.setSequence(nil)
+            loopingVideoView?.alpha = 0
+            loopingVideoView?.teardown()
+            preloadDynamicContent(for: item)
+        } else if item.isAnimated {
+            livePhotoView?.livePhoto = nil
+            livePhotoView?.alpha = 0
+            loopingVideoView?.alpha = 0
+            loopingVideoView?.teardown()
+            preloadDynamicContent(for: item)
+        } else if item.isLoopingVideoImage {
+            livePhotoView?.livePhoto = nil
+            livePhotoView?.alpha = 0
+            animatedView?.alpha = 0
+            animatedView?.setSequence(nil)
+            preloadDynamicContent(for: item)
         } else {
             livePhotoView?.livePhoto = nil
             livePhotoView?.alpha = 0
+            animatedView?.alpha = 0
+            animatedView?.setSequence(nil)
+            loopingVideoView?.alpha = 0
+            loopingVideoView?.teardown()
         }
 
         updateAccessibilityMetadata()
@@ -530,21 +567,21 @@ final class ZoomablePhotoPageView: UIView, UIScrollViewDelegate, UIGestureRecogn
             PhotoImageCache.shared.cancel(requestID)
             self.requestID = nil
         }
-        if let liveRequestID {
-            PhotoImageCache.shared.cancel(liveRequestID)
-            self.liveRequestID = nil
+        if let dynamicRequestID {
+            PhotoImageCache.shared.cancel(dynamicRequestID)
+            self.dynamicRequestID = nil
         }
-        pendingLivePlay = false
-        stopLivePlayback()
+        pendingDynamicPlay = false
+        stopDynamicPlayback()
     }
 
     func setActive(_ active: Bool) {
         isCurrent = active
         if !active {
-            pendingLivePlay = false
-            stopLivePlayback()
-        } else if let item, item.isLive, loadedLivePhoto == nil, liveRequestID == nil {
-            preloadLivePhoto(for: item)
+            pendingDynamicPlay = false
+            stopDynamicPlayback()
+        } else if let item, item.isDynamic, !hasLoadedDynamicMedia, dynamicRequestID == nil {
+            preloadDynamicContent(for: item)
         }
         updateAccessibilityMetadata()
     }
@@ -557,7 +594,7 @@ final class ZoomablePhotoPageView: UIView, UIScrollViewDelegate, UIGestureRecogn
 
     func animateProgrammaticDelete() {
         guard let item, !isAnimatingDeletion else { return }
-        stopLivePlayback()
+        stopDynamicPlayback()
         isAnimatingDeletion = true
         UIView.animate(withDuration: 0.22, delay: 0, options: [.curveEaseIn]) {
             self.zoomScrollView.transform = CGAffineTransform(translationX: 0, y: -self.bounds.height)
@@ -569,7 +606,15 @@ final class ZoomablePhotoPageView: UIView, UIScrollViewDelegate, UIGestureRecogn
         }
     }
 
-    // MARK: - Inline Live Photo Preloading & Playback
+    // MARK: - Unified Inline Playback (Live Photo + GIF / Animated WebP / APNG / HEICS)
+
+    private var hasLoadedDynamicMedia: Bool {
+        guard let item else { return false }
+        if item.isLive { return loadedLivePhoto != nil }
+        if item.isAnimated { return loadedAnimatedSequence != nil }
+        if item.isLoopingVideoImage { return loadedLoopingItem != nil }
+        return false
+    }
 
     private func ensureLivePhotoView() -> PHLivePhotoView {
         if let existing = livePhotoView {
@@ -589,25 +634,80 @@ final class ZoomablePhotoPageView: UIView, UIScrollViewDelegate, UIGestureRecogn
         return view
     }
 
-    private func preloadLivePhoto(for item: Media) {
-        guard item.isLive, item.asset != nil else { return }
-        if let cached = PhotoImageCache.shared.cachedLivePhoto(for: item.id) {
-            applyLoadedLivePhoto(cached, for: item.id)
-            return
+    private func ensureAnimatedView() -> AnimatedSequenceLayerView {
+        if let existing = animatedView {
+            existing.frame = mediaContainerView.bounds
+            return existing
         }
-        if let liveRequestID {
-            PhotoImageCache.shared.cancel(liveRequestID)
-            self.liveRequestID = nil
+        let view = AnimatedSequenceLayerView(frame: mediaContainerView.bounds)
+        view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        view.alpha = 0
+        mediaContainerView.addSubview(view)
+        animatedView = view
+        return view
+    }
+
+    private func ensureLoopingVideoView() -> LoopingVideoOverlayView {
+        if let existing = loopingVideoView {
+            existing.frame = mediaContainerView.bounds
+            return existing
         }
+        let view = LoopingVideoOverlayView(frame: mediaContainerView.bounds)
+        view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        view.alpha = 0
+        mediaContainerView.addSubview(view)
+        loopingVideoView = view
+        return view
+    }
+
+    private func preloadDynamicContent(for item: Media) {
+        if let dynamicRequestID {
+            PhotoImageCache.shared.cancel(dynamicRequestID)
+            self.dynamicRequestID = nil
+        }
+
         let expectedID = item.id
-        liveRequestID = PhotoImageCache.shared.loadLivePhoto(for: item, targetSize: targetSize) { [weak self] livePhoto in
-            guard let self, self.item?.id == expectedID else { return }
-            self.liveRequestID = nil
-            if let livePhoto {
-                self.applyLoadedLivePhoto(livePhoto, for: expectedID)
-            } else {
-                self.pendingLivePlay = false
-                if self.imageView.image != nil { self.spinner.stopAnimating() }
+        if item.isLive {
+            guard item.asset != nil else { return }
+            if let cached = PhotoImageCache.shared.cachedLivePhoto(for: item.id) {
+                applyLoadedLivePhoto(cached, for: expectedID)
+                return
+            }
+            dynamicRequestID = PhotoImageCache.shared.loadLivePhoto(for: item, targetSize: targetSize) { [weak self] livePhoto in
+                guard let self, self.item?.id == expectedID else { return }
+                self.dynamicRequestID = nil
+                if let livePhoto {
+                    self.applyLoadedLivePhoto(livePhoto, for: expectedID)
+                } else {
+                    self.pendingDynamicPlay = false
+                    if self.imageView.image != nil { self.spinner.stopAnimating() }
+                }
+            }
+        } else if item.isAnimated {
+            if let cached = PhotoImageCache.shared.cachedAnimatedSequence(for: item.id) {
+                applyLoadedAnimatedSequence(cached, for: expectedID)
+                return
+            }
+            dynamicRequestID = PhotoImageCache.shared.loadAnimatedSequence(for: item) { [weak self] seq in
+                guard let self, self.item?.id == expectedID else { return }
+                self.dynamicRequestID = nil
+                if let seq {
+                    self.applyLoadedAnimatedSequence(seq, for: expectedID)
+                } else {
+                    self.pendingDynamicPlay = false
+                    if self.imageView.image != nil { self.spinner.stopAnimating() }
+                }
+            }
+        } else if item.isLoopingVideoImage {
+            dynamicRequestID = PhotoImageCache.shared.loadLoopingVideoPlayerItem(for: item) { [weak self] playerItem in
+                guard let self, self.item?.id == expectedID else { return }
+                self.dynamicRequestID = nil
+                if let playerItem {
+                    self.applyLoadedLoopingItem(playerItem, for: expectedID)
+                } else {
+                    self.pendingDynamicPlay = false
+                    if self.imageView.image != nil { self.spinner.stopAnimating() }
+                }
             }
         }
     }
@@ -618,52 +718,94 @@ final class ZoomablePhotoPageView: UIView, UIScrollViewDelegate, UIGestureRecogn
         let lpView = ensureLivePhotoView()
         lpView.livePhoto = livePhoto
         lpView.layoutIfNeeded()
-        if pendingLivePlay && isCurrent && !isAnimatingDeletion {
-            pendingLivePlay = false
+        if pendingDynamicPlay && isCurrent && !isAnimatingDeletion {
+            pendingDynamicPlay = false
             spinner.stopAnimating()
-            beginInlineLivePlayback()
+            beginInlineDynamicPlayback()
         }
     }
 
-    func toggleInlineLivePlayback() {
-        guard let item, item.isLive else { return }
-        if isLivePlaying || pendingLivePlay {
-            pendingLivePlay = false
+    private func applyLoadedAnimatedSequence(_ sequence: AnimatedSequence, for id: String) {
+        guard item?.id == id else { return }
+        loadedAnimatedSequence = sequence
+        let animView = ensureAnimatedView()
+        animView.setSequence(sequence)
+        if pendingDynamicPlay && isCurrent && !isAnimatingDeletion {
+            pendingDynamicPlay = false
             spinner.stopAnimating()
-            stopLivePlayback()
+            beginInlineDynamicPlayback()
+        }
+    }
+
+    private func applyLoadedLoopingItem(_ playerItem: AVPlayerItem, for id: String) {
+        guard item?.id == id else { return }
+        loadedLoopingItem = playerItem
+        let lvView = ensureLoopingVideoView()
+        lvView.configure(playerItem: playerItem)
+        if pendingDynamicPlay && isCurrent && !isAnimatingDeletion {
+            pendingDynamicPlay = false
+            spinner.stopAnimating()
+            beginInlineDynamicPlayback()
+        }
+    }
+
+    func toggleInlineDynamicPlayback() {
+        guard let item, item.isDynamic else { return }
+        if isDynamicPlaying || pendingDynamicPlay {
+            pendingDynamicPlay = false
+            spinner.stopAnimating()
+            stopDynamicPlayback()
         } else {
             haptic.impactOccurred()
-            if loadedLivePhoto != nil {
-                beginInlineLivePlayback()
+            if hasLoadedDynamicMedia {
+                beginInlineDynamicPlayback()
             } else {
-                pendingLivePlay = true
+                pendingDynamicPlay = true
                 spinner.startAnimating()
-                preloadLivePhoto(for: item)
+                preloadDynamicContent(for: item)
             }
         }
     }
 
-    private func beginInlineLivePlayback() {
-        guard let livePhoto = loadedLivePhoto else { return }
-        configureLiveAudioSession()
-        let lpView = ensureLivePhotoView()
-        if lpView.livePhoto !== livePhoto {
-            lpView.livePhoto = livePhoto
-        }
-        lpView.frame = mediaContainerView.bounds
-        lpView.layoutIfNeeded()
-        UIView.animate(withDuration: 0.12) {
-            lpView.alpha = 1
-        }
-        lpView.startPlayback(with: .full)
-        if !isLivePlaying {
-            isLivePlaying = true
-            onLivePlaybackChanged?(true)
+    private func beginInlineDynamicPlayback() {
+        guard let item else { return }
+        if item.isLive, let livePhoto = loadedLivePhoto {
+            configureLiveAudioSession()
+            let lpView = ensureLivePhotoView()
+            if lpView.livePhoto !== livePhoto {
+                lpView.livePhoto = livePhoto
+            }
+            lpView.frame = mediaContainerView.bounds
+            lpView.layoutIfNeeded()
+            UIView.animate(withDuration: 0.12) {
+                lpView.alpha = 1
+            }
+            lpView.startPlayback(with: .full)
+            setDynamicPlayingState(true)
+        } else if item.isAnimated, let sequence = loadedAnimatedSequence {
+            let animView = ensureAnimatedView()
+            animView.frame = mediaContainerView.bounds
+            animView.setSequence(sequence)
+            animView.startPlaying()
+            UIView.animate(withDuration: 0.12) {
+                animView.alpha = 1
+            }
+            setDynamicPlayingState(true)
+        } else if item.isLoopingVideoImage, let playerItem = loadedLoopingItem {
+            configureLiveAudioSession()
+            let lvView = ensureLoopingVideoView()
+            lvView.frame = mediaContainerView.bounds
+            lvView.configure(playerItem: playerItem)
+            lvView.startPlaying()
+            UIView.animate(withDuration: 0.12) {
+                lvView.alpha = 1
+            }
+            setDynamicPlayingState(true)
         }
     }
 
-    func stopLivePlayback() {
-        pendingLivePlay = false
+    func stopDynamicPlayback() {
+        pendingDynamicPlay = false
         if imageView.image != nil {
             spinner.stopAnimating()
         }
@@ -673,9 +815,25 @@ final class ZoomablePhotoPageView: UIView, UIScrollViewDelegate, UIGestureRecogn
                 lpView.alpha = 0
             }
         }
-        if isLivePlaying {
-            isLivePlaying = false
-            onLivePlaybackChanged?(false)
+        if let animView = animatedView {
+            animView.stopPlaying()
+            UIView.animate(withDuration: 0.14) {
+                animView.alpha = 0
+            }
+        }
+        if let lvView = loopingVideoView {
+            lvView.stopPlaying()
+            UIView.animate(withDuration: 0.14) {
+                lvView.alpha = 0
+            }
+        }
+        setDynamicPlayingState(false)
+    }
+
+    private func setDynamicPlayingState(_ playing: Bool) {
+        if isDynamicPlaying != playing {
+            isDynamicPlaying = playing
+            onDynamicPlaybackChanged?(playing)
         }
     }
 
@@ -684,21 +842,21 @@ final class ZoomablePhotoPageView: UIView, UIScrollViewDelegate, UIGestureRecogn
         try? AVAudioSession.sharedInstance().setActive(true)
     }
 
-    @objc private func handleLiveLongPress(_ gesture: UILongPressGestureRecognizer) {
-        guard let item, item.isLive, !isAnimatingDeletion else { return }
+    @objc private func handleDynamicLongPress(_ gesture: UILongPressGestureRecognizer) {
+        guard let item, item.isDynamic, !isAnimatingDeletion else { return }
         switch gesture.state {
         case .began:
             haptic.prepare()
             haptic.impactOccurred()
-            if loadedLivePhoto != nil {
-                beginInlineLivePlayback()
+            if hasLoadedDynamicMedia {
+                beginInlineDynamicPlayback()
             } else {
-                pendingLivePlay = true
+                pendingDynamicPlay = true
                 spinner.startAnimating()
-                preloadLivePhoto(for: item)
+                preloadDynamicContent(for: item)
             }
         case .ended, .cancelled, .failed:
-            stopLivePlayback()
+            stopDynamicPlayback()
         default:
             break
         }
@@ -712,10 +870,7 @@ final class ZoomablePhotoPageView: UIView, UIScrollViewDelegate, UIGestureRecogn
             UIView.animate(withDuration: 0.12) {
                 self.livePhotoView?.alpha = 1
             }
-            if !self.isLivePlaying {
-                self.isLivePlaying = true
-                self.onLivePlaybackChanged?(true)
-            }
+            self.setDynamicPlayingState(true)
         }
     }
 
@@ -725,10 +880,7 @@ final class ZoomablePhotoPageView: UIView, UIScrollViewDelegate, UIGestureRecogn
             UIView.animate(withDuration: 0.16) {
                 self.livePhotoView?.alpha = 0
             }
-            if self.isLivePlaying {
-                self.isLivePlaying = false
-                self.onLivePlaybackChanged?(false)
-            }
+            self.setDynamicPlayingState(false)
         }
     }
 
@@ -739,10 +891,11 @@ final class ZoomablePhotoPageView: UIView, UIScrollViewDelegate, UIGestureRecogn
         accessibilityElementsHidden = !isCurrent
         if isCurrent, let item {
             accessibilityIdentifier = "photo.card"
-            accessibilityLabel = "\(item.isLive ? "实况照片" : "照片")，\(item.day) \(item.time)"
+            let kind = item.isLive ? "实况照片" : item.isLoopingVideoImage ? "循环实况" : item.isAnimated ? "动图" : "照片"
+            accessibilityLabel = "\(kind)，\(item.day) \(item.time)"
             accessibilityValue = isZoomedState ? "已缩放" : "原始大小"
-            accessibilityHint = item.isLive
-                ? "长按播放实况，双指或双击直接缩放，左右滑动翻看，向上滑动移入待删除"
+            accessibilityHint = item.isDynamic
+                ? "长按播放，双指或双击直接缩放，左右滑动翻看，向上滑动移入待删除"
                 : "双指或双击直接缩放，左右滑动翻看，向上滑动移入待删除"
         } else {
             accessibilityIdentifier = nil
@@ -776,6 +929,8 @@ final class ZoomablePhotoPageView: UIView, UIScrollViewDelegate, UIGestureRecogn
         mediaContainerView.frame = CGRect(x: 0, y: 0, width: fittedWidth, height: fittedHeight)
         imageView.frame = mediaContainerView.bounds
         livePhotoView?.frame = mediaContainerView.bounds
+        animatedView?.frame = mediaContainerView.bounds
+        loopingVideoView?.frame = mediaContainerView.bounds
         zoomScrollView.contentSize = CGSize(width: fittedWidth, height: fittedHeight)
         centerMediaView()
     }
@@ -809,7 +964,7 @@ final class ZoomablePhotoPageView: UIView, UIScrollViewDelegate, UIGestureRecogn
     // MARK: - Double-Tap Direct Zoom
 
     @objc private func handleDoubleTap(_ gesture: UITapGestureRecognizer) {
-        stopLivePlayback()
+        stopDynamicPlayback()
         if zoomScrollView.zoomScale > 1.05 {
             zoomScrollView.setZoomScale(1.0, animated: true)
         } else {
@@ -830,11 +985,11 @@ final class ZoomablePhotoPageView: UIView, UIScrollViewDelegate, UIGestureRecogn
     // MARK: - Gesture Delegates & Upward Swipe-to-Delete
 
     override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-        if gestureRecognizer === liveLongPressGesture {
-            return item?.isLive == true && !isAnimatingDeletion
+        if gestureRecognizer === dynamicLongPressGesture {
+            return item?.isDynamic == true && !isAnimatingDeletion
         }
         guard gestureRecognizer === upwardPanGesture else { return true }
-        guard !isAnimatingDeletion, !isLivePlaying, zoomScrollView.zoomScale <= 1.02 else { return false }
+        guard !isAnimatingDeletion, !isDynamicPlaying, zoomScrollView.zoomScale <= 1.02 else { return false }
         let velocity = upwardPanGesture.velocity(in: self)
         return velocity.y < -60 && abs(velocity.y) > abs(velocity.x) * 1.25
     }
@@ -846,7 +1001,7 @@ final class ZoomablePhotoPageView: UIView, UIScrollViewDelegate, UIGestureRecogn
 
         switch gesture.state {
         case .began, .changed:
-            stopLivePlayback()
+            stopDynamicPlayback()
             let dy = min(0, translation.y)
             let progress = min(1, max(0, -dy / 115))
             let scale = 1 - progress * 0.07
@@ -908,8 +1063,72 @@ final class ZoomablePhotoPageView: UIView, UIScrollViewDelegate, UIGestureRecogn
     }
 }
 
+/// Inline seamless-loop AVPlayerLayer overlay for Loop / Bounce Live Photos (`playbackStyle == .videoLooping`).
+private final class LoopingVideoOverlayView: UIView {
+    private var player: AVPlayer?
+    private var endObserver: NSObjectProtocol?
+    private weak var configuredItem: AVPlayerItem?
+
+    override class var layerClass: AnyClass { AVPlayerLayer.self }
+    private var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isUserInteractionEnabled = false
+        playerLayer.videoGravity = .resizeAspect
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    deinit {
+        if let endObserver {
+            NotificationCenter.default.removeObserver(endObserver)
+        }
+    }
+
+    func configure(playerItem: AVPlayerItem) {
+        if configuredItem === playerItem, player != nil { return }
+        teardown()
+        configuredItem = playerItem
+        let p = AVPlayer(playerItem: playerItem)
+        p.actionAtItemEnd = .none
+        p.isMuted = false
+        endObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime,
+            object: playerItem,
+            queue: .main
+        ) { [weak p] _ in
+            p?.seek(to: .zero)
+            p?.play()
+        }
+        player = p
+        playerLayer.player = p
+    }
+
+    func startPlaying() {
+        player?.seek(to: .zero)
+        player?.play()
+    }
+
+    func stopPlaying() {
+        player?.pause()
+    }
+
+    func teardown() {
+        if let endObserver {
+            NotificationCenter.default.removeObserver(endObserver)
+            self.endObserver = nil
+        }
+        player?.pause()
+        playerLayer.player = nil
+        player = nil
+        configuredItem = nil
+    }
+}
+
 #else
-// MARK: - Native macOS Zoomable Photo Browser + Inline Live Photo Playback
+// MARK: - Native macOS Zoomable Photo Browser + Unified Inline Live Photo & GIF Playback
 
 import AppKit
 
@@ -917,10 +1136,10 @@ struct ZoomablePhotoPager<SummaryContent: View>: View {
     let items: [Media]
     @Binding var currentIndex: Int
     @Binding var isZoomed: Bool
-    @Binding var isPlayingLive: Bool
+    @Binding var isPlayingDynamic: Bool
     let scrollTrigger: UUID
     let deleteTrigger: UUID
-    let livePlayTrigger: UUID
+    let dynamicPlayTrigger: UUID
     let onSwipeDelete: (Media) -> Void
     let summaryContent: () -> SummaryContent
 
@@ -931,10 +1150,13 @@ struct ZoomablePhotoPager<SummaryContent: View>: View {
     @State private var swipeUpOffset: CGFloat = 0
     @State private var flyingOut = false
     @State private var loadedLivePhoto: PHLivePhoto?
-    @State private var liveRequestID: PHImageRequestID?
+    @State private var loadedAnimatedSequence: AnimatedSequence?
+    @State private var loadedLoopingItem: AVPlayerItem?
+    @State private var dynamicRequestID: PHImageRequestID?
+    @State private var isLongPressHeld = false
     @State private var hoveringCanvas = false
     @State private var lastDeleteTrigger = UUID()
-    @State private var lastLivePlayTrigger = UUID()
+    @State private var lastDynamicPlayTrigger = UUID()
 
     private var totalPages: Int {
         items.isEmpty ? 1 : items.count + 1
@@ -956,21 +1178,41 @@ struct ZoomablePhotoPager<SummaryContent: View>: View {
                 if let item = activePhoto {
                     let effectiveZoom = max(1.0, min(5.0, zoomScale * magnifyDelta))
                     let deleteProgress = min(1.0, max(0.0, -swipeUpOffset / 110))
+                    let mediaW = max(200, geo.size.width - (effectiveZoom > 1.02 ? 0 : 96))
+                    let mediaH = max(200, geo.size.height - (effectiveZoom > 1.02 ? 0 : 16))
 
                     ZStack {
                         Picture(item: item, pixels: effectiveZoom > 1.6 ? 2800 : 1800, fit: true, cornerRadius: effectiveZoom > 1.02 ? 0 : 14, darkPlaceholder: true)
-                            .frame(width: max(200, geo.size.width - (effectiveZoom > 1.02 ? 0 : 96)),
-                                   height: max(200, geo.size.height - (effectiveZoom > 1.02 ? 0 : 16)))
+                            .frame(width: mediaW, height: mediaH)
 
                         if item.isLive, let livePhoto = loadedLivePhoto {
                             MacInlineLivePhotoView(
                                 livePhoto: livePhoto,
-                                isPlaying: $isPlayingLive
+                                isPlaying: $isPlayingDynamic
                             )
-                            .frame(width: max(200, geo.size.width - (effectiveZoom > 1.02 ? 0 : 96)),
-                                   height: max(200, geo.size.height - (effectiveZoom > 1.02 ? 0 : 16)))
-                            .opacity(isPlayingLive ? 1 : 0)
-                            .animation(.easeInOut(duration: 0.14), value: isPlayingLive)
+                            .frame(width: mediaW, height: mediaH)
+                            .opacity(isPlayingDynamic ? 1 : 0)
+                            .animation(.easeInOut(duration: 0.14), value: isPlayingDynamic)
+                            .allowsHitTesting(false)
+                        } else if item.isAnimated, let sequence = loadedAnimatedSequence {
+                            MacInlineAnimatedView(
+                                sequence: sequence,
+                                isPlaying: isPlayingDynamic
+                            )
+                            .frame(width: mediaW, height: mediaH)
+                            .clipShape(.rect(cornerRadius: effectiveZoom > 1.02 ? 0 : 14, style: .continuous))
+                            .opacity(isPlayingDynamic ? 1 : 0)
+                            .animation(.easeInOut(duration: 0.14), value: isPlayingDynamic)
+                            .allowsHitTesting(false)
+                        } else if item.isLoopingVideoImage, let loopingItem = loadedLoopingItem {
+                            MacInlineLoopingVideoView(
+                                playerItem: loopingItem,
+                                isPlaying: isPlayingDynamic
+                            )
+                            .frame(width: mediaW, height: mediaH)
+                            .clipShape(.rect(cornerRadius: effectiveZoom > 1.02 ? 0 : 14, style: .continuous))
+                            .opacity(isPlayingDynamic ? 1 : 0)
+                            .animation(.easeInOut(duration: 0.14), value: isPlayingDynamic)
                             .allowsHitTesting(false)
                         }
 
@@ -997,13 +1239,15 @@ struct ZoomablePhotoPager<SummaryContent: View>: View {
                         toggleDoubleClickZoom()
                     }
                     .onLongPressGesture(minimumDuration: 0.22, maximumDistance: 20, pressing: { pressing in
-                        guard item.isLive else { return }
-                        if pressing {
-                            startLiveIfReady(for: item)
-                        } else if isPlayingLive {
-                            isPlayingLive = false
+                        if !pressing && isLongPressHeld {
+                            isLongPressHeld = false
+                            isPlayingDynamic = false
                         }
-                    }, perform: {})
+                    }, perform: {
+                        guard item.isDynamic else { return }
+                        isLongPressHeld = true
+                        startDynamicIfReady(for: item)
+                    })
                     .gesture(
                         MagnifyGesture()
                             .updating($magnifyDelta) { value, state, _ in
@@ -1059,7 +1303,6 @@ struct ZoomablePhotoPager<SummaryContent: View>: View {
                         .frame(maxWidth: 520, maxHeight: min(560, max(320, geo.size.height - 24)))
                 }
 
-                // Desktop left / right edge navigation arrows (clean hover appearance)
                 if !isZoomed {
                     HStack {
                         if safeIndex > 0 {
@@ -1092,7 +1335,6 @@ struct ZoomablePhotoPager<SummaryContent: View>: View {
                     .animation(.easeInOut(duration: 0.16), value: hoveringCanvas)
                 }
 
-                // Subtle zoom level pill when zoomed on macOS
                 if isZoomed {
                     VStack {
                         Spacer()
@@ -1120,7 +1362,6 @@ struct ZoomablePhotoPager<SummaryContent: View>: View {
             .clipped()
             .onHover { hoveringCanvas = $0 }
         }
-        // macOS zoom keyboard shortcuts
         .background {
             Group {
                 Button("") { adjustZoom(by: 0.5) }
@@ -1142,34 +1383,34 @@ struct ZoomablePhotoPager<SummaryContent: View>: View {
         }
         .onAppear {
             PhotoImageCache.shared.preheat(items: items, targetSize: CGSize(width: 1800, height: 1800))
-            preloadLiveForCurrent()
+            preloadDynamicForCurrent()
         }
         .onChange(of: items.map(\.id)) {
             PhotoImageCache.shared.preheat(items: items, targetSize: CGSize(width: 1800, height: 1800))
             resetTransientState()
-            preloadLiveForCurrent()
+            preloadDynamicForCurrent()
         }
         .onChange(of: currentIndex) {
             resetTransientState()
-            preloadLiveForCurrent()
+            preloadDynamicForCurrent()
         }
         .onChange(of: deleteTrigger) { _, newVal in
             guard newVal != lastDeleteTrigger, let item = activePhoto else { return }
             lastDeleteTrigger = newVal
             triggerDeleteAnimation(item)
         }
-        .onChange(of: livePlayTrigger) { _, newVal in
-            guard newVal != lastLivePlayTrigger, let item = activePhoto, item.isLive else { return }
-            lastLivePlayTrigger = newVal
-            if isPlayingLive {
-                isPlayingLive = false
+        .onChange(of: dynamicPlayTrigger) { _, newVal in
+            guard newVal != lastDynamicPlayTrigger, let item = activePhoto, item.isDynamic else { return }
+            lastDynamicPlayTrigger = newVal
+            if isPlayingDynamic {
+                isPlayingDynamic = false
             } else {
-                startLiveIfReady(for: item)
+                startDynamicIfReady(for: item)
             }
         }
         .onDisappear {
-            if let liveRequestID { PhotoImageCache.shared.cancel(liveRequestID) }
-            isPlayingLive = false
+            if let dynamicRequestID { PhotoImageCache.shared.cancel(dynamicRequestID) }
+            isPlayingDynamic = false
         }
     }
 
@@ -1205,7 +1446,7 @@ struct ZoomablePhotoPager<SummaryContent: View>: View {
     }
 
     private func triggerDeleteAnimation(_ item: Media) {
-        isPlayingLive = false
+        isPlayingDynamic = false
         withAnimation(.easeIn(duration: 0.2)) {
             flyingOut = true
         }
@@ -1223,36 +1464,80 @@ struct ZoomablePhotoPager<SummaryContent: View>: View {
         swipeUpOffset = 0
         flyingOut = false
         isZoomed = false
-        isPlayingLive = false
+        isPlayingDynamic = false
     }
 
-    private func preloadLiveForCurrent() {
-        if let liveRequestID {
-            PhotoImageCache.shared.cancel(liveRequestID)
-            self.liveRequestID = nil
+    private func preloadDynamicForCurrent() {
+        if let dynamicRequestID {
+            PhotoImageCache.shared.cancel(dynamicRequestID)
+            self.dynamicRequestID = nil
         }
         loadedLivePhoto = nil
-        guard let item = activePhoto, item.isLive else { return }
-        if let cached = PhotoImageCache.shared.cachedLivePhoto(for: item.id) {
-            loadedLivePhoto = cached
-            return
-        }
+        loadedAnimatedSequence = nil
+        loadedLoopingItem = nil
+        isLongPressHeld = false
+        guard let item = activePhoto, item.isDynamic else { return }
         let expectedID = item.id
-        liveRequestID = PhotoImageCache.shared.loadLivePhoto(for: item, targetSize: CGSize(width: 1800, height: 1800)) { live in
-            guard activePhoto?.id == expectedID else { return }
-            loadedLivePhoto = live
+
+        if item.isLive {
+            if let cached = PhotoImageCache.shared.cachedLivePhoto(for: item.id) {
+                loadedLivePhoto = cached
+                return
+            }
+            dynamicRequestID = PhotoImageCache.shared.loadLivePhoto(for: item, targetSize: CGSize(width: 1800, height: 1800)) { live in
+                guard activePhoto?.id == expectedID else { return }
+                loadedLivePhoto = live
+            }
+        } else if item.isAnimated {
+            if let cached = PhotoImageCache.shared.cachedAnimatedSequence(for: item.id) {
+                loadedAnimatedSequence = cached
+                return
+            }
+            dynamicRequestID = PhotoImageCache.shared.loadAnimatedSequence(for: item) { seq in
+                guard activePhoto?.id == expectedID else { return }
+                loadedAnimatedSequence = seq
+            }
+        } else if item.isLoopingVideoImage {
+            dynamicRequestID = PhotoImageCache.shared.loadLoopingVideoPlayerItem(for: item) { playerItem in
+                guard activePhoto?.id == expectedID else { return }
+                loadedLoopingItem = playerItem
+            }
         }
     }
 
-    private func startLiveIfReady(for item: Media) {
-        if loadedLivePhoto != nil {
-            isPlayingLive = true
-        } else {
-            let expectedID = item.id
-            liveRequestID = PhotoImageCache.shared.loadLivePhoto(for: item, targetSize: CGSize(width: 1800, height: 1800)) { live in
-                guard activePhoto?.id == expectedID, let live else { return }
-                loadedLivePhoto = live
-                isPlayingLive = true
+    private func startDynamicIfReady(for item: Media) {
+        if item.isLive {
+            if loadedLivePhoto != nil {
+                isPlayingDynamic = true
+            } else {
+                let expectedID = item.id
+                dynamicRequestID = PhotoImageCache.shared.loadLivePhoto(for: item, targetSize: CGSize(width: 1800, height: 1800)) { live in
+                    guard activePhoto?.id == expectedID, let live else { return }
+                    loadedLivePhoto = live
+                    isPlayingDynamic = true
+                }
+            }
+        } else if item.isAnimated {
+            if loadedAnimatedSequence != nil {
+                isPlayingDynamic = true
+            } else {
+                let expectedID = item.id
+                dynamicRequestID = PhotoImageCache.shared.loadAnimatedSequence(for: item) { seq in
+                    guard activePhoto?.id == expectedID, let seq else { return }
+                    loadedAnimatedSequence = seq
+                    isPlayingDynamic = true
+                }
+            }
+        } else if item.isLoopingVideoImage {
+            if loadedLoopingItem != nil {
+                isPlayingDynamic = true
+            } else {
+                let expectedID = item.id
+                dynamicRequestID = PhotoImageCache.shared.loadLoopingVideoPlayerItem(for: item) { playerItem in
+                    guard activePhoto?.id == expectedID, let playerItem else { return }
+                    loadedLoopingItem = playerItem
+                    isPlayingDynamic = true
+                }
             }
         }
     }
@@ -1308,6 +1593,124 @@ private struct MacInlineLivePhotoView: NSViewRepresentable {
                 currentlyPlaying = false
                 if isPlaying { isPlaying = false }
             }
+        }
+    }
+}
+
+private struct MacInlineAnimatedView: NSViewRepresentable {
+    let sequence: AnimatedSequence
+    let isPlaying: Bool
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> AnimatedSequenceLayerView {
+        let view = AnimatedSequenceLayerView()
+        view.setSequence(sequence)
+        context.coordinator.sequence = sequence
+        if isPlaying { view.startPlaying() }
+        return view
+    }
+
+    func updateNSView(_ nsView: AnimatedSequenceLayerView, context: Context) {
+        if context.coordinator.sequence !== sequence {
+            context.coordinator.sequence = sequence
+            nsView.setSequence(sequence)
+        }
+        if isPlaying {
+            nsView.startPlaying()
+        } else {
+            nsView.stopPlaying()
+        }
+    }
+
+    static func dismantleNSView(_ nsView: AnimatedSequenceLayerView, coordinator: Coordinator) {
+        nsView.stopPlaying()
+    }
+
+    final class Coordinator {
+        var sequence: AnimatedSequence?
+    }
+}
+
+private struct MacInlineLoopingVideoView: NSViewRepresentable {
+    let playerItem: AVPlayerItem
+    let isPlaying: Bool
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        view.wantsLayer = true
+        let layer = AVPlayerLayer()
+        layer.videoGravity = .resizeAspect
+        layer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+        view.layer = layer
+        context.coordinator.attach(playerItem: playerItem, to: layer)
+        if isPlaying { context.coordinator.play() }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        if let layer = nsView.layer as? AVPlayerLayer {
+            context.coordinator.attach(playerItem: playerItem, to: layer)
+        }
+        if isPlaying {
+            context.coordinator.play()
+        } else {
+            context.coordinator.pause()
+        }
+    }
+
+    static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
+        coordinator.teardown()
+    }
+
+    final class Coordinator {
+        private var player: AVPlayer?
+        private weak var attachedItem: AVPlayerItem?
+        private var endObserver: NSObjectProtocol?
+        private var playing = false
+
+        func attach(playerItem: AVPlayerItem, to layer: AVPlayerLayer) {
+            if attachedItem === playerItem, player != nil { return }
+            teardown()
+            attachedItem = playerItem
+            let p = AVPlayer(playerItem: playerItem)
+            p.actionAtItemEnd = .none
+            endObserver = NotificationCenter.default.addObserver(
+                forName: .AVPlayerItemDidPlayToEndTime,
+                object: playerItem,
+                queue: .main
+            ) { [weak p] _ in
+                p?.seek(to: .zero)
+                p?.play()
+            }
+            player = p
+            layer.player = p
+        }
+
+        func play() {
+            guard !playing else { return }
+            playing = true
+            player?.seek(to: .zero)
+            player?.play()
+        }
+
+        func pause() {
+            guard playing else { return }
+            playing = false
+            player?.pause()
+        }
+
+        func teardown() {
+            if let endObserver {
+                NotificationCenter.default.removeObserver(endObserver)
+                self.endObserver = nil
+            }
+            player?.pause()
+            player = nil
+            attachedItem = nil
+            playing = false
         }
     }
 }

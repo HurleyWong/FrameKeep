@@ -95,8 +95,15 @@ struct TrashSheetView: View {
                             .accessibilityIdentifier("restore")
 
                             Button(role: .destructive) {
-                                confirmation = chosen
-                                alert = true
+                                if library.needsFirstDeletionPrompt {
+                                    confirmation = chosen
+                                    alert = true
+                                } else {
+                                    Task {
+                                        await library.commitDeletion(chosen)
+                                        selected = []
+                                    }
+                                }
                             } label: {
                                 Label("删除 \(chosen.count) 项", systemImage: "trash")
                                     .frame(maxWidth: .infinity)
@@ -143,6 +150,7 @@ struct TrashSheetView: View {
             ) {
                 Button("取消", role: .cancel) { confirmation = [] }
                 Button("确认删除", role: .destructive) {
+                    library.markFirstDeletionConfirmed()
                     let accepted = confirmation
                     Task {
                         await library.commitDeletion(accepted)
@@ -151,8 +159,8 @@ struct TrashSheetView: View {
                     }
                 }
             } message: {
-                Text(library.demo ? "不会修改你的照片图库。" :
-                    "这会从图库和所有相簿中删除所选项目，可在系统「最近删除」中找回。")
+                Text(library.demo ? "不会修改你的照片图库。首次确认后，后续删除将直接生效。" :
+                    "这会从图库和所有相簿中删除所选项目，可在系统「最近删除」中找回。首次确认后，后续删除将直接调用系统确认，不再重复弹窗。")
             }
         }
         #if os(macOS)

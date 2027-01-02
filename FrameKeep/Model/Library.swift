@@ -550,6 +550,16 @@ final class Library {
         generatePhotoPacks()
     }
 
+    var needsFirstDeletionPrompt: Bool {
+        !ledger.hasConfirmedDeletionOnce
+    }
+
+    func markFirstDeletionConfirmed() {
+        guard !ledger.hasConfirmedDeletionOnce else { return }
+        ledger.hasConfirmedDeletionOnce = true
+        persist()
+    }
+
     func commitDeletion(_ selection: Set<String>) async {
         let ids = ledger.confirmed(selection, accessible: Set(index.keys))
         guard !busy, !ids.isEmpty, ids == selection else { return }
@@ -563,6 +573,7 @@ final class Library {
 
         do {
             if !demo { try await PhotoService.delete(ids) }
+            ledger.hasConfirmedDeletionOnce = true
             ledger.forget(ids)
             ledger.deletedPhotoCount += photoCount
             ledger.deletedVideoCount += videoCount
@@ -581,6 +592,12 @@ final class Library {
             favorites.subtract(ids)
             persist()
         } catch {
+            if let phError = error as? PHPhotosError, phError.code == .userCancelled {
+                return
+            }
+            if (error as NSError).domain == PHPhotosErrorDomain && (error as NSError).code == PHPhotosError.userCancelled.rawValue {
+                return
+            }
             self.error = "删除未完成，项目仍保留在待删除清单中。\n\(error.localizedDescription)"
             needsReload = true
         }

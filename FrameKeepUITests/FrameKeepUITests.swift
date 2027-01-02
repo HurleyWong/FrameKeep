@@ -75,6 +75,16 @@ final class FrameKeepUITests: XCTestCase {
         XCTAssertEqual(counter.label, "1 / 8")
         capture("Photos-BlackCanvas")
 
+        // View shooting location on map sheet
+        let locationBtn = app.buttons["photo.locationButton"]
+        XCTAssertTrue(locationBtn.waitForExistence(timeout: 4))
+        locationBtn.tap()
+        XCTAssertTrue(app.staticTexts["location.placeName"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["location.openMaps"].exists)
+        capture("PhotoLocationSheet")
+        app.buttons["location.close"].tap()
+        XCTAssertTrue(counter.waitForExistence(timeout: 4))
+
         // Direct zoom on the photo without entering any separate detail view
         let photoCard = app.otherElements["photo.card"].firstMatch
         XCTAssertEqual(photoCard.value as? String, "原始大小")
@@ -99,6 +109,29 @@ final class FrameKeepUITests: XCTestCase {
         let onePred = NSPredicate(format: "label == '1 / 8'")
         expectation(for: onePred, evaluatedWith: counter)
         waitForExpectations(timeout: 4)
+
+        // Locate the animated GIF sample in the 8-photo pack and verify inline playback (no detail modal)
+        var foundGif = app.buttons["photo.gifBadge"].exists
+        for _ in 0..<7 where !foundGif {
+            app.otherElements["photo.card"].firstMatch.swipeLeft()
+            if app.buttons["photo.gifBadge"].waitForExistence(timeout: 1.2) {
+                foundGif = true
+                break
+            }
+        }
+        XCTAssertTrue(foundGif, "Expected animated GIF badge in demo pack")
+        let gifBadge = app.buttons["photo.gifBadge"]
+        gifBadge.tap()
+        let playingPred = NSPredicate(format: "label == '停止播放'")
+        expectation(for: playingPred, evaluatedWith: gifBadge)
+        waitForExpectations(timeout: 4)
+        XCTAssertTrue(counter.exists, "GIF should play inline inside photo browser without opening a modal")
+        capture("Photos-GIF-InlinePlaying")
+        gifBadge.tap()
+
+        // Long-pressing GIF also stays inline without opening any modal
+        app.otherElements["photo.card"].firstMatch.press(forDuration: 0.55)
+        XCTAssertTrue(counter.exists)
 
         // Back button returns to the 3 random albums
         app.buttons["photo.back"].tap()
@@ -131,7 +164,14 @@ final class FrameKeepUITests: XCTestCase {
         XCTAssertTrue(app.buttons["video.like"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["video.share"].exists)
         XCTAssertTrue(app.buttons["video.delete"].exists)
+        XCTAssertTrue(app.buttons["video.locationButton"].waitForExistence(timeout: 4))
         capture("Videos-Feed-Douyin")
+
+        // Verify shooting location sheet from video feed as well
+        app.buttons["video.locationButton"].tap()
+        XCTAssertTrue(app.staticTexts["location.placeName"].waitForExistence(timeout: 5))
+        app.buttons["location.close"].tap()
+        XCTAssertTrue(app.buttons["video.like"].waitForExistence(timeout: 4))
 
         app.buttons["video.like"].tap()
         app.buttons["video.delete"].tap()
@@ -140,10 +180,24 @@ final class FrameKeepUITests: XCTestCase {
         XCTAssertTrue(app.buttons["stats.openTrash"].waitForExistence(timeout: 5))
         capture("Stats")
 
+        // First deletion MUST show in-app confirmation prompt
         app.buttons["stats.openTrash"].tap()
         XCTAssertTrue(app.buttons["delete"].waitForExistence(timeout: 4))
         app.buttons["delete"].tap()
+        XCTAssertTrue(app.alerts.buttons["确认删除"].waitForExistence(timeout: 4))
         app.alerts.buttons["确认删除"].tap()
         XCTAssertTrue(app.staticTexts["待删除清单为空"].waitForExistence(timeout: 4))
+        app.buttons["bin.close"].tap()
+
+        // Second deletion MUST skip the in-app confirmation alert completely
+        tabButton("视频").tap()
+        XCTAssertTrue(app.buttons["video.delete"].waitForExistence(timeout: 5))
+        app.buttons["video.delete"].tap()
+
+        tabButton("统计").tap()
+        XCTAssertTrue(app.buttons["stats.deleteAll"].waitForExistence(timeout: 5))
+        app.buttons["stats.deleteAll"].tap()
+        XCTAssertFalse(app.alerts.buttons["确认删除"].waitForExistence(timeout: 1.5))
+        XCTAssertTrue(app.staticTexts["目前没有待删除的照片或视频。"].waitForExistence(timeout: 4))
     }
 }

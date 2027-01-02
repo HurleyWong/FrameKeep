@@ -9,13 +9,14 @@ struct PhotoBatchView: View {
     @State private var activePackID: UUID
     @State private var currentIndex = 0
     @State private var isZoomed = false
-    @State private var isPlayingLive = false
+    @State private var isPlayingDynamic = false
     @State private var scrollTrigger = UUID()
     @State private var deleteTrigger = UUID()
-    @State private var livePlayTrigger = UUID()
+    @State private var dynamicPlayTrigger = UUID()
 
-    @State private var fullViewerItem: Media?
     @State private var dayAnchor: Media?
+    @State private var locationAnchor: Media?
+    @State private var resolvedPlaceName: String?
     @State private var sharePayload: SharePayload?
     @State private var sharing = false
     @State private var showTrashSheet = false
@@ -50,10 +51,10 @@ struct PhotoBatchView: View {
                     items: batch,
                     currentIndex: $currentIndex,
                     isZoomed: $isZoomed,
-                    isPlayingLive: $isPlayingLive,
+                    isPlayingDynamic: $isPlayingDynamic,
                     scrollTrigger: scrollTrigger,
                     deleteTrigger: deleteTrigger,
-                    livePlayTrigger: livePlayTrigger,
+                    dynamicPlayTrigger: dynamicPlayTrigger,
                     onSwipeDelete: { item in
                         commitSwipeDelete(item)
                     },
@@ -93,8 +94,8 @@ struct PhotoBatchView: View {
                 }
                 .keyboardShortcut(.delete, modifiers: [])
                 Button("") {
-                    if let activePhoto, activePhoto.isLive {
-                        livePlayTrigger = UUID()
+                    if let activePhoto, activePhoto.isDynamic {
+                        dynamicPlayTrigger = UUID()
                     }
                 }
                 .keyboardShortcut(.space, modifiers: [])
@@ -125,7 +126,7 @@ struct PhotoBatchView: View {
         .onChange(of: activePackID) {
             currentIndex = 0
             isZoomed = false
-            isPlayingLive = false
+            isPlayingDynamic = false
             scrollTrigger = UUID()
         }
         .onChange(of: batch.count) { _, newCount in
@@ -133,8 +134,15 @@ struct PhotoBatchView: View {
                 currentIndex = newCount
             }
         }
-        .fullScreenModal(item: $fullViewerItem) { Viewer(item: $0) }
+        .task(id: activePhoto?.id) {
+            guard let activePhoto else { resolvedPlaceName = nil; return }
+            resolvedPlaceName = LocationResolver.shared.cachedShortName(for: activePhoto)
+            if activePhoto.location != nil && resolvedPlaceName == nil {
+                resolvedPlaceName = await LocationResolver.shared.resolve(for: activePhoto)?.shortName
+            }
+        }
         .sheet(item: $dayAnchor) { DaySheetView(anchor: $0) }
+        .sheet(item: $locationAnchor) { PhotoLocationSheet(item: $0) }
         .sharePresenter(payload: $sharePayload)
         .sheet(isPresented: $showTrashSheet) { TrashSheetView().modifier(FailureAlert()) }
         .alert(
@@ -143,11 +151,12 @@ struct PhotoBatchView: View {
         ) {
             Button("取消", role: .cancel) {}
             Button("确认删除", role: .destructive) {
+                library.markFirstDeletionConfirmed()
                 let ids = Set(batchDeleted.map(\.id))
                 Task { await library.commitDeletion(ids) }
             }
         } message: {
-            Text(library.demo ? "仅移除演示照片，不会修改你的系统图库。" : "将从系统照片和所有相簿中删除，可在系统「最近删除」中找回。")
+            Text(library.demo ? "仅移除演示照片，不会修改你的系统图库。首次确认后，后续删除将直接生效。" : "将从系统照片和所有相簿中删除，可在系统「最近删除」中找回。首次确认后，后续删除将直接调用系统确认，不再重复弹窗。")
         }
     }
 
@@ -184,20 +193,28 @@ struct PhotoBatchView: View {
             .accessibilityIdentifier("photo.back")
             .accessibilityLabel("返回随机相册")
 
-            if let activePhoto, activePhoto.isLive {
+            if let activePhoto, activePhoto.isDynamic {
+                let isLive = activePhoto.isLive
+                let isLoop = activePhoto.isLoopingVideoImage
+                let playingIcon = isLive ? "livephoto.play" : "pause.circle.fill"
+                let idleIcon = isLive ? "livephoto" : (isLoop ? "repeat.circle" : "play.circle")
+                let playingTitle = isLive ? "实况播放中" : (isLoop ? "循环播放中" : "动图播放中")
+                let idleTitle = isLive ? "实况" : (isLoop ? "循环" : "GIF")
+                let badgeID = isLive ? "photo.liveBadge" : (isLoop ? "photo.loopBadge" : "photo.gifBadge")
+
                 Button {
-                    livePlayTrigger = UUID()
+                    dynamicPlayTrigger = UUID()
                 } label: {
                     let pill = HStack(spacing: 5) {
-                        Image(systemName: isPlayingLive ? "livephoto.play" : "livephoto")
+                        Image(systemName: isPlayingDynamic ? playingIcon : idleIcon)
                             .font(.caption.weight(.semibold))
-                        Text(isPlayingLive ? "实况播放中" : "实况")
+                        Text(isPlayingDynamic ? playingTitle : idleTitle)
                             .font(.caption.weight(.semibold))
                     }
                     .padding(.horizontal, 11)
                     .frame(height: 32)
 
-                    if isPlayingLive {
+                    if isPlayingDynamic {
                         pill
                             .foregroundStyle(Color.black)
                             .background(Color.white, in: Capsule())
@@ -208,25 +225,8 @@ struct PhotoBatchView: View {
                     }
                 }
                 .buttonStyle(.plain)
-                .accessibilityIdentifier("photo.liveBadge")
-                .accessibilityLabel(isPlayingLive ? "停止播放实况照片" : "播放实况照片")
-            } else if let activePhoto, activePhoto.isAnimated {
-                Button {
-                    fullViewerItem = activePhoto
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "play.circle")
-                            .font(.caption.weight(.semibold))
-                        Text("GIF")
-                            .font(.caption.weight(.semibold))
-                    }
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 11)
-                    .frame(height: 32)
-                    .floating(Capsule(), onImage: true)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("播放动图")
+                .accessibilityIdentifier(badgeID)
+                .accessibilityLabel(isPlayingDynamic ? "停止播放" : "播放\(idleTitle)")
             }
 
             Spacer()
@@ -321,7 +321,12 @@ struct PhotoBatchView: View {
             VStack(spacing: 10) {
                 if !deleted.isEmpty {
                     Button(role: .destructive) {
-                        confirmBatchDelete = true
+                        if library.needsFirstDeletionPrompt {
+                            confirmBatchDelete = true
+                        } else {
+                            let ids = Set(deleted.map(\.id))
+                            Task { await library.commitDeletion(ids) }
+                        }
                     } label: {
                         Text("确认删除这 \(deleted.count) 张")
                             .font(.subheadline.weight(.semibold))
@@ -413,28 +418,51 @@ struct PhotoBatchView: View {
             .padding(.top, 6)
 
             if let item = activePhoto {
-                HStack(spacing: 8) {
-                    Button {
-                        if item.date != nil { dayAnchor = item }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Text(item.day)
-                            if !item.time.isEmpty {
-                                Text("·")
-                                Text(item.time)
+                HStack(alignment: .center, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Button {
+                            if item.date != nil { dayAnchor = item }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(item.day)
+                                if !item.time.isEmpty {
+                                    Text("·")
+                                    Text(item.time)
+                                }
+                                if item.date != nil {
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption2.weight(.semibold))
+                                        .opacity(0.55)
+                                }
                             }
-                            if item.date != nil {
+                            .font(.subheadline)
+                            .foregroundStyle(.white.opacity(0.78))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(item.date == nil)
+                        .accessibilityIdentifier("photo.dayButton")
+
+                        Button {
+                            locationAnchor = item
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: item.location != nil ? "mappin.and.ellipse" : "mappin.slash")
+                                    .font(.caption2.weight(.semibold))
+                                Text(item.location != nil ? (resolvedPlaceName ?? "查看拍摄地点") : "无拍摄地点")
+                                    .lineLimit(1)
                                 Image(systemName: "chevron.right")
                                     .font(.caption2.weight(.semibold))
                                     .opacity(0.55)
                             }
+                            .font(.caption)
+                            .foregroundStyle(.white.opacity(item.location != nil ? 0.66 : 0.38))
+                            .padding(.vertical, 3)
+                            .padding(.trailing, 8)
+                            .contentShape(Rectangle())
                         }
-                        .font(.subheadline)
-                        .foregroundStyle(.white.opacity(0.75))
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("photo.locationButton")
                     }
-                    .buttonStyle(.plain)
-                    .disabled(item.date == nil)
-                    .accessibilityIdentifier("photo.dayButton")
 
                     Spacer()
 
@@ -496,12 +524,12 @@ struct PhotoBatchView: View {
                 .padding(.top, 2)
 
                 #if os(macOS)
-                Text(item.isLive ? "长按或按空格播放实况 · 双击/⌘+缩放 · ← → 浏览 · ↑/Delete 删除" : "← → 浏览 · 双击/触控板缩放 · ↑ 或 Delete 删除")
+                Text(item.isDynamic ? "长按或按空格播放 · 双击/⌘+缩放 · ← → 浏览 · ↑/Delete 删除" : "← → 浏览 · 双击/触控板缩放 · ↑ 或 Delete 删除")
                     .font(.caption2)
                     .foregroundStyle(.white.opacity(0.35))
                     .padding(.bottom, 10)
                 #else
-                Text(item.isLive ? "长按播放实况 · 双指或双击缩放 · 上滑删除" : "左右滑动浏览 · 双指或双击缩放 · 上滑删除")
+                Text(item.isDynamic ? "长按播放 · 双指或双击缩放 · 上滑删除" : "左右滑动浏览 · 双指或双击缩放 · 上滑删除")
                     .font(.caption2)
                     .foregroundStyle(.white.opacity(0.35))
                     .padding(.bottom, 8)

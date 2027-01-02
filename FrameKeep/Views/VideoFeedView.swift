@@ -24,6 +24,7 @@ struct VideoFeedView: View {
     @State private var sharingID: String?
     @State private var showTrashSheet = false
     @State private var dayAnchor: Media?
+    @State private var locationAnchor: Media?
 
     @State private var showUndoToast = false
     @State private var undoToastTask: Task<Void, Never>?
@@ -31,7 +32,7 @@ struct VideoFeedView: View {
     @State private var selectionTrigger = 0
 
     private var isVisibleAndActive: Bool {
-        library.tab == .videos && scenePhase == .active && !showTrashSheet && sharePayload == nil && dayAnchor == nil
+        library.tab == .videos && scenePhase == .active && !showTrashSheet && sharePayload == nil && dayAnchor == nil && locationAnchor == nil
     }
 
     var body: some View {
@@ -63,7 +64,8 @@ struct VideoFeedView: View {
                                 onLike: { toggleFavorite(item) },
                                 onShare: { share(item) },
                                 onDelete: { deleteVideo(item, in: videos) },
-                                onTapDay: { if item.date != nil { dayAnchor = item } }
+                                onTapDay: { if item.date != nil { dayAnchor = item } },
+                                onTapLocation: { if item.location != nil { locationAnchor = item } }
                             )
                             .containerRelativeFrame([.horizontal, .vertical])
                             .id(item.id)
@@ -152,6 +154,7 @@ struct VideoFeedView: View {
         .sharePresenter(payload: $sharePayload)
         .sheet(isPresented: $showTrashSheet) { TrashSheetView().modifier(FailureAlert()) }
         .sheet(item: $dayAnchor) { DaySheetView(anchor: $0) }
+        .sheet(item: $locationAnchor) { PhotoLocationSheet(item: $0) }
     }
 
     private func stepVideo(by delta: Int, in videos: [Media], activeID: String?) {
@@ -382,6 +385,7 @@ private struct VideoFeedPage: View {
     let onShare: () -> Void
     let onDelete: () -> Void
     let onTapDay: () -> Void
+    let onTapLocation: () -> Void
 
     @Environment(Library.self) private var library
     @State private var player: AVPlayer?
@@ -390,6 +394,7 @@ private struct VideoFeedPage: View {
     @State private var loadingVideo = false
     @State private var loadFailed = false
     @State private var fileSizeBytes: Int64?
+    @State private var placeName: String?
     @State private var showHeartBurst = false
     @State private var endObserver: NSObjectProtocol?
 
@@ -573,6 +578,27 @@ private struct VideoFeedPage: View {
                         }
                         .font(.subheadline)
                         .foregroundStyle(.white.opacity(0.84))
+
+                        if item.location != nil {
+                            Button(action: onTapLocation) {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "mappin.and.ellipse")
+                                        .font(.caption2.weight(.semibold))
+                                    Text(placeName ?? "查看拍摄地点")
+                                        .lineLimit(1)
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption2.weight(.semibold))
+                                        .opacity(0.7)
+                                }
+                                .font(.caption)
+                                .foregroundStyle(.white.opacity(0.82))
+                                .padding(.vertical, 5)
+                                .padding(.trailing, 8)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier(isCurrentPage ? "video.locationButton" : "video.location.offscreen")
+                        }
                     }
                     .shadow(color: .black.opacity(0.35), radius: 6, y: 2)
 
@@ -588,12 +614,16 @@ private struct VideoFeedPage: View {
                 )
                 .frame(height: 2.5)
                 .padding(.horizontal, 18)
-                .padding(.bottom, max(12, safeBottom + 10))
+                .padding(.bottom, max(28, safeBottom + 14))
             }
         }
         .clipped()
         .task(id: item.id) {
             fileSizeBytes = await library.loadFileSize(for: item)
+            placeName = LocationResolver.shared.cachedShortName(for: item)
+            if item.location != nil && placeName == nil {
+                placeName = await LocationResolver.shared.resolve(for: item)?.shortName
+            }
         }
         .onAppear {
             if isActive { loadAndPlay() }

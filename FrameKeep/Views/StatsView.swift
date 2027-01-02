@@ -48,11 +48,12 @@ struct StatsView: View {
             ) {
                 Button("取消", role: .cancel) {}
                 Button("确认删除", role: .destructive) {
+                    library.markFirstDeletionConfirmed()
                     let ids = Set(library.bin.map(\.id))
                     Task { await library.commitDeletion(ids) }
                 }
             } message: {
-                Text(library.demo ? "不会修改你的系统照片图库。" : "这会从系统图库和所有相簿中删除这些项目，可在系统「最近删除」中找回。")
+                Text(library.demo ? "不会修改你的系统照片图库。首次确认后，后续删除将直接生效。" : "这会从系统图库和所有相簿中删除这些项目，可在系统「最近删除」中找回。首次确认后，后续删除将直接调用系统确认，不再重复弹窗。")
             }
             .alert("重置已浏览记录？", isPresented: $confirmReset) {
                 Button("重置", role: .destructive) { library.resetProgress() }
@@ -232,7 +233,12 @@ struct StatsView: View {
                     .accessibilityIdentifier("stats.openTrash")
 
                     Button(role: .destructive) {
-                        confirmDeleteAll = true
+                        if library.needsFirstDeletionPrompt {
+                            confirmDeleteAll = true
+                        } else {
+                            let ids = Set(library.bin.map(\.id))
+                            Task { await library.commitDeletion(ids) }
+                        }
                     } label: {
                         Text("全部删除")
                             .font(.subheadline.weight(.semibold))

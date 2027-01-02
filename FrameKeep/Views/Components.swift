@@ -2,11 +2,141 @@ import SwiftUI
 import PhotosUI
 import AVKit
 import ImageIO
+import QuartzCore
 #if os(macOS)
 import AppKit
 #else
 import UIKit
 #endif
+
+/// Cross-platform decoded animated image sequence (GIF, animated WebP, APNG, HEICS)
+/// preserving exact per-frame delays for smooth CoreAnimation playback on iOS, iPadOS, and macOS.
+final class AnimatedSequence: @unchecked Sendable {
+    let frames: [CGImage]
+    let keyTimes: [NSNumber]
+    let duration: Double
+    let byteCost: Int
+
+    init(frames: [CGImage], keyTimes: [NSNumber], duration: Double) {
+        self.frames = frames
+        self.keyTimes = keyTimes
+        self.duration = max(0.1, duration)
+        self.byteCost = frames.reduce(0) { $0 + $1.bytesPerRow * $1.height }
+    }
+
+    var firstFrame: CGImage? { frames.first }
+
+    func makeKeyframeAnimation() -> CAKeyframeAnimation {
+        let animation = CAKeyframeAnimation(keyPath: "contents")
+        animation.calculationMode = .discrete
+        if let last = frames.last {
+            animation.values = frames + [last]
+            animation.keyTimes = keyTimes + [NSNumber(value: 1.0)]
+        } else {
+            animation.values = frames
+            animation.keyTimes = keyTimes
+        }
+        animation.duration = duration
+        animation.repeatCount = .infinity
+        animation.isRemovedOnCompletion = false
+        return animation
+    }
+
+    static func decode(from data: Data, maxFrames: Int = 180) -> AnimatedSequence? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        let count = CGImageSourceGetCount(source)
+        guard count >= 2 else { return nil }
+
+        // Uniformly subsample very long GIFs while preserving true total playback duration.
+        let strideStep = max(1, Int(ceil(Double(count) / Double(maxFrames))))
+        let targetCount = max(2, (count + strideStep - 1) / strideStep)
+        let maxSide = min(960, max(320, Int(sqrt(22_000_000.0 / Double(targetCount)))))
+        let options = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxSide
+        ] as CFDictionary
+
+        var frames: [CGImage] = []
+        var delays: [Double] = []
+        frames.reserveCapacity(targetCount)
+        delays.reserveCapacity(targetCount)
+
+        var idx = 0
+        while idx < count {
+            var bucketDelay = 0.0
+            let bucketEnd = min(count, idx + strideStep)
+            for j in idx..<bucketEnd {
+                bucketDelay += frameDelay(at: j, source: source)
+            }
+            if let cgFrame = CGImageSourceCreateThumbnailAtIndex(source, idx, options) {
+                frames.append(cgFrame)
+                delays.append(max(0.02, bucketDelay))
+            }
+            idx = bucketEnd
+        }
+
+        guard frames.count >= 2 else { return nil }
+        let totalDuration = max(0.1, delays.reduce(0, +))
+        var keyTimes: [NSNumber] = []
+        keyTimes.reserveCapacity(frames.count)
+        var elapsed = 0.0
+        for d in delays {
+            keyTimes.append(NSNumber(value: min(0.9999, elapsed / totalDuration)))
+            elapsed += d
+        }
+        return AnimatedSequence(frames: frames, keyTimes: keyTimes, duration: totalDuration)
+    }
+
+    static func makeDemoSequence(from image: PlatformImage) -> AnimatedSequence? {
+        #if os(macOS)
+        guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
+        #else
+        guard let cg = image.cgImage else { return nil }
+        #endif
+        let w = CGFloat(cg.width)
+        let h = CGFloat(cg.height)
+        guard w > 40, h > 40 else { return nil }
+
+        let zoomSteps: [CGFloat] = [1.0, 1.015, 1.03, 1.045, 1.06, 1.075, 1.06, 1.045, 1.03, 1.015]
+        var frames: [CGImage] = []
+        for zoom in zoomSteps {
+            let cw = w / zoom
+            let ch = h / zoom
+            let rect = CGRect(x: (w - cw) / 2, y: (h - ch) / 2, width: cw, height: ch).integral
+            if let cropped = cg.cropping(to: rect) {
+                frames.append(cropped)
+            }
+        }
+        guard frames.count >= 2 else { return nil }
+        let count = frames.count
+        let keyTimes = (0..<count).map { NSNumber(value: Double($0) / Double(count)) }
+        return AnimatedSequence(frames: frames, keyTimes: keyTimes, duration: Double(count) * 0.11)
+    }
+
+    private static func frameDelay(at index: Int, source: CGImageSource) -> Double {
+        guard let props = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any] else {
+            return 0.1
+        }
+        let dictionaries: [(CFString, CFString, CFString)] = [
+            (kCGImagePropertyGIFDictionary, kCGImagePropertyGIFUnclampedDelayTime, kCGImagePropertyGIFDelayTime),
+            (kCGImagePropertyWebPDictionary, kCGImagePropertyWebPUnclampedDelayTime, kCGImagePropertyWebPDelayTime),
+            (kCGImagePropertyPNGDictionary, kCGImagePropertyAPNGUnclampedDelayTime, kCGImagePropertyAPNGDelayTime),
+            (kCGImagePropertyHEICSDictionary, kCGImagePropertyHEICSUnclampedDelayTime, kCGImagePropertyHEICSDelayTime)
+        ]
+        for (dictKey, unclampedKey, clampedKey) in dictionaries {
+            if let dict = props[dictKey] as? [CFString: Any] {
+                if let unclamped = dict[unclampedKey] as? Double, unclamped > 0.01 {
+                    return unclamped
+                }
+                if let clamped = dict[clampedKey] as? Double, clamped > 0.01 {
+                    return clamped
+                }
+            }
+        }
+        return 0.1
+    }
+}
 
 @MainActor
 final class PhotoImageCache {
@@ -14,12 +144,15 @@ final class PhotoImageCache {
 
     private let cache = NSCache<NSString, PlatformImage>()
     private let liveCache = NSCache<NSString, PHLivePhoto>()
+    private let animatedCache = NSCache<NSString, AnimatedSequence>()
     private let manager = PHCachingImageManager()
 
     private init() {
         cache.countLimit = 80
         cache.totalCostLimit = 220 * 1024 * 1024
         liveCache.countLimit = 12
+        animatedCache.countLimit = 10
+        animatedCache.totalCostLimit = 140 * 1024 * 1024
         manager.allowsCachingHighQualityImages = true
     }
 
@@ -177,6 +310,99 @@ final class PhotoImageCache {
                 } else if !isDegraded {
                     completion(nil)
                 }
+            }
+        }
+    }
+
+    func cachedAnimatedSequence(for id: String) -> AnimatedSequence? {
+        animatedCache.object(forKey: id as NSString)
+    }
+
+    @discardableResult
+    func loadAnimatedSequence(
+        for item: Media,
+        completion: @escaping @MainActor (AnimatedSequence?) -> Void
+    ) -> PHImageRequestID? {
+        if let hit = cachedAnimatedSequence(for: item.id) {
+            completion(hit)
+            return nil
+        }
+        guard item.isAnimated else {
+            completion(nil)
+            return nil
+        }
+        guard let asset = item.asset else {
+            let id = item.id
+            let fallback = PlatformImage.bundledSample(named: "\(id).jpg")
+            Task.detached(priority: .userInitiated) {
+                let seq = fallback.flatMap { AnimatedSequence.makeDemoSequence(from: $0) }
+                await MainActor.run {
+                    if let seq {
+                        self.animatedCache.setObject(seq, forKey: id as NSString, cost: seq.byteCost)
+                    }
+                    completion(seq)
+                }
+            }
+            return nil
+        }
+
+        return requestAnimatedData(for: asset, id: item.id, version: .current, allowOriginalFallback: true, completion: completion)
+    }
+
+    private func requestAnimatedData(
+        for asset: PHAsset,
+        id: String,
+        version: PHImageRequestOptionsVersion,
+        allowOriginalFallback: Bool,
+        completion: @escaping @MainActor (AnimatedSequence?) -> Void
+    ) -> PHImageRequestID {
+        let options = PHImageRequestOptions()
+        options.isNetworkAccessAllowed = true
+        options.deliveryMode = .highQualityFormat
+        options.version = version
+
+        return manager.requestImageDataAndOrientation(for: asset, options: options) { [weak self] data, _, _, info in
+            let cancelled = (info?[PHImageCancelledKey] as? Bool) == true
+            guard !cancelled else { return }
+            Task.detached(priority: .userInitiated) {
+                let decoded = data.flatMap { AnimatedSequence.decode(from: $0) }
+                await MainActor.run {
+                    if let decoded {
+                        self?.animatedCache.setObject(decoded, forKey: id as NSString, cost: decoded.byteCost)
+                        completion(decoded)
+                    } else if allowOriginalFallback && version != .original {
+                        _ = self?.requestAnimatedData(
+                            for: asset,
+                            id: id,
+                            version: .original,
+                            allowOriginalFallback: false,
+                            completion: completion
+                        )
+                    } else {
+                        completion(nil)
+                    }
+                }
+            }
+        }
+    }
+
+    @discardableResult
+    func loadLoopingVideoPlayerItem(
+        for item: Media,
+        completion: @escaping @MainActor (AVPlayerItem?) -> Void
+    ) -> PHImageRequestID? {
+        guard item.isLoopingVideoImage, let asset = item.asset else {
+            completion(nil)
+            return nil
+        }
+        let options = PHVideoRequestOptions()
+        options.isNetworkAccessAllowed = true
+        options.deliveryMode = .automatic
+        return manager.requestPlayerItem(forVideo: asset, options: options) { playerItem, info in
+            let cancelled = (info?[PHImageCancelledKey] as? Bool) == true
+            guard !cancelled else { return }
+            Task { @MainActor in
+                completion(playerItem)
             }
         }
     }
@@ -630,16 +856,55 @@ private struct LiveView: UIViewRepresentable {
     func updateUIView(_ uiView: PHLivePhotoView, context: Context) {}
 }
 
+final class AnimatedSequenceLayerView: UIView {
+    private let animKey = "framekeep.animated.contents"
+    private var sequence: AnimatedSequence?
+    private var playing = false
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isUserInteractionEnabled = false
+        layer.contentsGravity = .resizeAspect
+        layer.masksToBounds = true
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func setSequence(_ sequence: AnimatedSequence?) {
+        self.sequence = sequence
+        layer.removeAnimation(forKey: animKey)
+        playing = false
+        layer.contents = sequence?.firstFrame
+    }
+
+    func startPlaying() {
+        guard let sequence, !playing else { return }
+        playing = true
+        layer.contents = sequence.firstFrame
+        layer.removeAnimation(forKey: animKey)
+        layer.add(sequence.makeKeyframeAnimation(), forKey: animKey)
+    }
+
+    func stopPlaying() {
+        playing = false
+        layer.removeAnimation(forKey: animKey)
+        layer.contents = sequence?.firstFrame
+    }
+}
+
 private struct AnimatedView: UIViewRepresentable {
-    let image: UIImage
-    func makeUIView(context: Context) -> UIImageView {
-        let view = UIImageView(image: image)
-        view.contentMode = .scaleAspectFit
-        view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        view.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+    let sequence: AnimatedSequence
+    func makeUIView(context: Context) -> AnimatedSequenceLayerView {
+        let view = AnimatedSequenceLayerView()
+        view.setSequence(sequence)
+        view.startPlaying()
         return view
     }
-    func updateUIView(_ uiView: UIImageView, context: Context) {}
+    func updateUIView(_ uiView: AnimatedSequenceLayerView, context: Context) {}
+    static func dismantleUIView(_ uiView: AnimatedSequenceLayerView, coordinator: ()) {
+        uiView.stopPlaying()
+    }
 }
 #else
 private struct LiveView: NSViewRepresentable {
@@ -654,17 +919,62 @@ private struct LiveView: NSViewRepresentable {
     func updateNSView(_ nsView: PHLivePhotoView, context: Context) {}
 }
 
+final class AnimatedSequenceLayerView: NSView {
+    private let animKey = "framekeep.animated.contents"
+    private var sequence: AnimatedSequence?
+    private var playing = false
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.contentsGravity = .resizeAspect
+        layer?.masksToBounds = true
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func makeBackingLayer() -> CALayer {
+        let l = CALayer()
+        l.contentsGravity = .resizeAspect
+        l.masksToBounds = true
+        return l
+    }
+
+    func setSequence(_ sequence: AnimatedSequence?) {
+        self.sequence = sequence
+        layer?.removeAnimation(forKey: animKey)
+        playing = false
+        layer?.contents = sequence?.firstFrame
+    }
+
+    func startPlaying() {
+        guard let sequence, !playing else { return }
+        playing = true
+        wantsLayer = true
+        layer?.contentsGravity = .resizeAspect
+        layer?.contents = sequence.firstFrame
+        layer?.removeAnimation(forKey: animKey)
+        layer?.add(sequence.makeKeyframeAnimation(), forKey: animKey)
+    }
+
+    func stopPlaying() {
+        playing = false
+        layer?.removeAnimation(forKey: animKey)
+        layer?.contents = sequence?.firstFrame
+    }
+}
+
 private struct AnimatedView: NSViewRepresentable {
-    let image: NSImage
-    func makeNSView(context: Context) -> NSImageView {
-        let view = NSImageView(image: image)
-        view.imageScaling = .scaleProportionallyUpOrDown
-        view.animates = true
+    let sequence: AnimatedSequence
+    func makeNSView(context: Context) -> AnimatedSequenceLayerView {
+        let view = AnimatedSequenceLayerView()
+        view.setSequence(sequence)
+        view.startPlaying()
         return view
     }
-    func updateNSView(_ nsView: NSImageView, context: Context) {
-        nsView.image = image
-        nsView.animates = true
+    func updateNSView(_ nsView: AnimatedSequenceLayerView, context: Context) {}
+    static func dismantleNSView(_ nsView: AnimatedSequenceLayerView, coordinator: ()) {
+        nsView.stopPlaying()
     }
 }
 #endif
@@ -674,7 +984,7 @@ struct Viewer: View {
     @Environment(\.dismiss) private var dismiss
     @State private var player: AVPlayer?
     @State private var live: PHLivePhoto?
-    @State private var animation: PlatformImage?
+    @State private var animation: AnimatedSequence?
     @State private var request: PHImageRequestID?
     @State private var error = false
     @State private var zoom: CGFloat = 1
@@ -691,7 +1001,7 @@ struct Viewer: View {
             } else if let live {
                 LiveView(photo: live)
             } else if let animation {
-                AnimatedView(image: animation)
+                AnimatedView(sequence: animation)
             } else {
                 Picture(item: item, pixels: 3600, fit: true, darkPlaceholder: true)
                     .scaleEffect(max(1, min(6, zoom * pinch)))
@@ -728,7 +1038,7 @@ struct Viewer: View {
                     Label("无法载入动态内容", systemImage: "icloud.slash")
                         .padding(.horizontal, 16).padding(.vertical, 10)
                         .background(.thinMaterial, in: Capsule())
-                } else if item.isVideo || item.isLive || item.isAnimated {
+                } else if item.isVideo || item.isDynamic {
                     ProgressView().tint(.white)
                 }
             }
@@ -758,67 +1068,31 @@ struct Viewer: View {
     }
 
     private func load() {
-        guard let asset = item.asset else { return }
-        let manager = PHImageManager.default()
-        if item.isVideo {
+        if item.isVideo || item.isLoopingVideoImage {
+            guard let asset = item.asset else { return }
             let options = PHVideoRequestOptions()
             options.isNetworkAccessAllowed = true
-            request = manager.requestPlayerItem(forVideo: asset, options: options) { result, _ in
+            request = PHImageManager.default().requestPlayerItem(forVideo: asset, options: options) { result, _ in
                 Task { @MainActor in
                     guard active else { return }
                     guard let result else { error = true; return }
-                    player = AVPlayer(playerItem: result)
-                    player?.play()
+                    let p = AVPlayer(playerItem: result)
+                    player = p
+                    p.play()
                 }
             }
         } else if item.isLive {
-            let options = PHLivePhotoRequestOptions()
-            options.isNetworkAccessAllowed = true
-            options.deliveryMode = .highQualityFormat
-            request = manager.requestLivePhoto(
-                for: asset,
-                targetSize: CGSize(width: 1600, height: 1600),
-                contentMode: .aspectFit,
-                options: options
-            ) { result, _ in
-                Task { @MainActor in live = result; error = result == nil }
+            request = PhotoImageCache.shared.loadLivePhoto(for: item, targetSize: CGSize(width: 1600, height: 1600)) { result in
+                guard active else { return }
+                live = result
+                error = result == nil
             }
         } else if item.isAnimated {
-            let options = PHImageRequestOptions()
-            options.isNetworkAccessAllowed = true
-            request = manager.requestImageDataAndOrientation(for: asset, options: options) { data, _, _, _ in
-                Task.detached {
-                    #if os(iOS)
-                    let image = data.flatMap(Self.decodeAnimation)
-                    #else
-                    let image = data.flatMap { NSImage(data: $0) }
-                    #endif
-                    await MainActor.run { animation = image; error = image == nil }
-                }
+            request = PhotoImageCache.shared.loadAnimatedSequence(for: item) { seq in
+                guard active else { return }
+                animation = seq
+                error = seq == nil
             }
         }
     }
-
-    #if os(iOS)
-    nonisolated private static func decodeAnimation(_ data: Data) -> UIImage? {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
-        let count = CGImageSourceGetCount(source)
-        guard (2...240).contains(count) else { return nil }
-        let width = min(800, Int(sqrt(16_000_000 / Double(count))))
-        let options = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceThumbnailMaxPixelSize: width
-        ] as CFDictionary
-        var frames = [UIImage]()
-        var duration = 0.0
-        for i in 0..<count {
-            guard let frame = CGImageSourceCreateThumbnailAtIndex(source, i, options) else { continue }
-            let properties = CGImageSourceCopyPropertiesAtIndex(source, i, nil) as? [CFString: Any]
-            let gif = properties?[kCGImagePropertyGIFDictionary] as? [CFString: Any]
-            duration += max(0.02, gif?[kCGImagePropertyGIFDelayTime] as? Double ?? 0.1)
-            frames.append(UIImage(cgImage: frame))
-        }
-        return UIImage.animatedImage(with: frames, duration: duration)
-    }
-    #endif
 }
