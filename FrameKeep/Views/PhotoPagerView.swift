@@ -1,11 +1,13 @@
 import SwiftUI
-import UIKit
 import Photos
 import PhotosUI
 import AVFoundation
 
+#if os(iOS)
+import UIKit
+
 /// Native 120fps horizontal paging photo browser with direct pinch/double-tap zoom,
-/// inline long-press Live Photo playback, and smooth upward-swipe deletion.
+/// inline long-press Live Photo playback, and smooth upward-swipe deletion (iOS & iPadOS).
 struct ZoomablePhotoPager<SummaryContent: View>: UIViewControllerRepresentable {
     let items: [Media]
     @Binding var currentIndex: Int
@@ -59,7 +61,7 @@ struct ZoomablePhotoPager<SummaryContent: View>: UIViewControllerRepresentable {
     }
 }
 
-// MARK: - Paging View Controller
+// MARK: - iOS / iPadOS Paging View Controller
 
 @MainActor
 final class PhotoPagerViewController<SummaryContent: View>: UIViewController, UIScrollViewDelegate {
@@ -130,14 +132,12 @@ final class PhotoPagerViewController<SummaryContent: View>: UIViewController, UI
         let itemsChanged = oldIDs != newIDs
         items = newItems
 
-        // Preheat display-sized images into RAM for the current batch
         if newIDs != preheatedIDs {
             preheatedIDs = newIDs
             let targetPixels = displayTargetSize()
             PhotoImageCache.shared.preheat(items: newItems, targetSize: targetPixels)
         }
 
-        // Keep summary hosting controller synced
         if let host = summaryHost {
             host.rootView = summaryRootView
         } else {
@@ -149,7 +149,6 @@ final class PhotoPagerViewController<SummaryContent: View>: UIViewController, UI
             summaryHost = host
         }
 
-        // Prune removed pages immediately
         let validSet = Set(newIDs)
         for (id, pageView) in mountedPages where !validSet.contains(id) {
             pageView.cancelLoad()
@@ -212,7 +211,7 @@ final class PhotoPagerViewController<SummaryContent: View>: UIViewController, UI
         let scale = view.window?.screen.scale ?? 3.0
         let width = max(view.bounds.width, 393) * scale
         let height = max(view.bounds.height, 640) * scale
-        let maxSide = min(1600, max(width, height))
+        let maxSide = min(1800, max(width, height))
         return CGSize(width: maxSide, height: maxSide)
     }
 
@@ -253,10 +252,12 @@ final class PhotoPagerViewController<SummaryContent: View>: UIViewController, UI
 
         if let summaryView = summaryHost?.view {
             let summaryIdx = items.count
+            let maxCardW = min(max(200, size.width - 28), 540)
+            let insetX = (size.width - maxCardW) / 2
             summaryView.frame = CGRect(
-                x: CGFloat(summaryIdx) * pageWidth + pageSpacing / 2 + 14,
+                x: CGFloat(summaryIdx) * pageWidth + pageSpacing / 2 + insetX,
                 y: 8,
-                width: max(200, size.width - 28),
+                width: maxCardW,
                 height: max(200, size.height - 16)
             )
             summaryView.isHidden = false
@@ -310,7 +311,6 @@ final class PhotoPagerViewController<SummaryContent: View>: UIViewController, UI
             }
         }
 
-        // Unmount far-away pages (important when user sets batch size to 50 or 100)
         for (id, pageView) in mountedPages where !activeWindowIDs.contains(id) {
             pageView.cancelLoad()
             pageView.removeFromSuperview()
@@ -335,7 +335,6 @@ final class PhotoPagerViewController<SummaryContent: View>: UIViewController, UI
         let clamped = min(max(0, computed), max(0, totalPages - 1))
 
         if clamped != currentIndex {
-            // Reset zoom & stop Live Photo playback on the page we just left
             if items.indices.contains(currentIndex) {
                 let previousPage = mountedPages[items[currentIndex].id]
                 previousPage?.stopLivePlayback()
@@ -440,7 +439,6 @@ final class ZoomablePhotoPageView: UIView, UIScrollViewDelegate, UIGestureRecogn
         spinner.hidesWhenStopped = true
         addSubview(spinner)
 
-        // Minimal upward-swipe delete indicator pill
         deleteBadge.backgroundColor = UIColor.white.withAlphaComponent(0.18)
         deleteBadge.layer.cornerRadius = 19
         deleteBadge.layer.cornerCurve = .continuous
@@ -609,6 +607,7 @@ final class ZoomablePhotoPageView: UIView, UIScrollViewDelegate, UIGestureRecogn
                 self.applyLoadedLivePhoto(livePhoto, for: expectedID)
             } else {
                 self.pendingLivePlay = false
+                if self.imageView.image != nil { self.spinner.stopAnimating() }
             }
         }
     }
@@ -837,7 +836,6 @@ final class ZoomablePhotoPageView: UIView, UIScrollViewDelegate, UIGestureRecogn
         guard gestureRecognizer === upwardPanGesture else { return true }
         guard !isAnimatingDeletion, !isLivePlaying, zoomScrollView.zoomScale <= 1.02 else { return false }
         let velocity = upwardPanGesture.velocity(in: self)
-        // Strictly upward swipe only; horizontal drags pass straight to outer UIScrollView
         return velocity.y < -60 && abs(velocity.y) > abs(velocity.x) * 1.25
     }
 
@@ -909,3 +907,408 @@ final class ZoomablePhotoPageView: UIView, UIScrollViewDelegate, UIGestureRecogn
         updateZoomState(scale > 1.02)
     }
 }
+
+#else
+// MARK: - Native macOS Zoomable Photo Browser + Inline Live Photo Playback
+
+import AppKit
+
+struct ZoomablePhotoPager<SummaryContent: View>: View {
+    let items: [Media]
+    @Binding var currentIndex: Int
+    @Binding var isZoomed: Bool
+    @Binding var isPlayingLive: Bool
+    let scrollTrigger: UUID
+    let deleteTrigger: UUID
+    let livePlayTrigger: UUID
+    let onSwipeDelete: (Media) -> Void
+    let summaryContent: () -> SummaryContent
+
+    @State private var zoomScale: CGFloat = 1.0
+    @GestureState private var magnifyDelta: CGFloat = 1.0
+    @State private var panOffset: CGSize = .zero
+    @GestureState private var panDelta: CGSize = .zero
+    @State private var swipeUpOffset: CGFloat = 0
+    @State private var flyingOut = false
+    @State private var loadedLivePhoto: PHLivePhoto?
+    @State private var liveRequestID: PHImageRequestID?
+    @State private var hoveringCanvas = false
+    @State private var lastDeleteTrigger = UUID()
+    @State private var lastLivePlayTrigger = UUID()
+
+    private var totalPages: Int {
+        items.isEmpty ? 1 : items.count + 1
+    }
+
+    private var safeIndex: Int {
+        min(max(0, currentIndex), max(0, totalPages - 1))
+    }
+
+    private var activePhoto: Media? {
+        safeIndex < items.count ? items[safeIndex] : nil
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack {
+                Color.black
+
+                if let item = activePhoto {
+                    let effectiveZoom = max(1.0, min(5.0, zoomScale * magnifyDelta))
+                    let deleteProgress = min(1.0, max(0.0, -swipeUpOffset / 110))
+
+                    ZStack {
+                        Picture(item: item, pixels: effectiveZoom > 1.6 ? 2800 : 1800, fit: true, cornerRadius: effectiveZoom > 1.02 ? 0 : 14, darkPlaceholder: true)
+                            .frame(width: max(200, geo.size.width - (effectiveZoom > 1.02 ? 0 : 96)),
+                                   height: max(200, geo.size.height - (effectiveZoom > 1.02 ? 0 : 16)))
+
+                        if item.isLive, let livePhoto = loadedLivePhoto {
+                            MacInlineLivePhotoView(
+                                livePhoto: livePhoto,
+                                isPlaying: $isPlayingLive
+                            )
+                            .frame(width: max(200, geo.size.width - (effectiveZoom > 1.02 ? 0 : 96)),
+                                   height: max(200, geo.size.height - (effectiveZoom > 1.02 ? 0 : 16)))
+                            .opacity(isPlayingLive ? 1 : 0)
+                            .animation(.easeInOut(duration: 0.14), value: isPlayingLive)
+                            .allowsHitTesting(false)
+                        }
+
+                        if deleteProgress > 0.14 {
+                            let ready = deleteProgress >= 0.78
+                            Label(ready ? "松手移入待删" : "上滑移入待删", systemImage: "trash")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 10)
+                                .background(ready ? Color.red : Color.white.opacity(0.18), in: Capsule())
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .scaleEffect(effectiveZoom * (1 - deleteProgress * 0.07))
+                    .offset(
+                        x: effectiveZoom > 1.02 ? (panOffset.width + panDelta.width) : 0,
+                        y: (effectiveZoom > 1.02 ? (panOffset.height + panDelta.height) : 0) + (flyingOut ? -geo.size.height : swipeUpOffset)
+                    )
+                    .opacity(flyingOut ? 0 : (1 - deleteProgress * 0.28))
+                    .id(item.id)
+                    .contentShape(Rectangle())
+                    .onTapGesture(count: 2) {
+                        toggleDoubleClickZoom()
+                    }
+                    .onLongPressGesture(minimumDuration: 0.22, maximumDistance: 20, pressing: { pressing in
+                        guard item.isLive else { return }
+                        if pressing {
+                            startLiveIfReady(for: item)
+                        } else if isPlayingLive {
+                            isPlayingLive = false
+                        }
+                    }, perform: {})
+                    .gesture(
+                        MagnifyGesture()
+                            .updating($magnifyDelta) { value, state, _ in
+                                state = value.magnification
+                            }
+                            .onEnded { value in
+                                let next = max(1.0, min(5.0, zoomScale * value.magnification))
+                                withAnimation(.snappy(duration: 0.2)) {
+                                    zoomScale = next < 1.06 ? 1.0 : next
+                                    if zoomScale == 1.0 { panOffset = .zero }
+                                    isZoomed = zoomScale > 1.02
+                                }
+                            }
+                    )
+                    .simultaneousGesture(
+                        DragGesture(minimumDistance: 12)
+                            .updating($panDelta) { value, state, _ in
+                                if zoomScale > 1.02 {
+                                    state = value.translation
+                                }
+                            }
+                            .onChanged { value in
+                                guard zoomScale <= 1.02 else { return }
+                                if value.translation.height < 0 && abs(value.translation.height) > abs(value.translation.width) * 1.15 {
+                                    swipeUpOffset = value.translation.height
+                                }
+                            }
+                            .onEnded { value in
+                                if zoomScale > 1.02 {
+                                    panOffset.width += value.translation.width
+                                    panOffset.height += value.translation.height
+                                    return
+                                }
+                                let tx = value.translation.width
+                                let ty = value.translation.height
+                                if ty < -85 && abs(ty) > abs(tx) * 1.15 {
+                                    triggerDeleteAnimation(item)
+                                } else {
+                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                                        swipeUpOffset = 0
+                                    }
+                                    if abs(tx) > 55 && abs(tx) > abs(ty) * 1.15 {
+                                        stepPage(by: tx < 0 ? 1 : -1)
+                                    }
+                                }
+                            }
+                    )
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityIdentifier("photo.card")
+                    .accessibilityValue(isZoomed ? "已缩放" : "原始大小")
+                } else {
+                    summaryContent()
+                        .frame(maxWidth: 520, maxHeight: min(560, max(320, geo.size.height - 24)))
+                }
+
+                // Desktop left / right edge navigation arrows (clean hover appearance)
+                if !isZoomed {
+                    HStack {
+                        if safeIndex > 0 {
+                            Button { stepPage(by: -1) } label: {
+                                Image(systemName: "chevron.left")
+                                    .font(.title3.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 42, height: 42)
+                                    .floating(Circle(), onImage: true)
+                            }
+                            .buttonStyle(.plain)
+                            .opacity(hoveringCanvas ? 0.95 : 0.45)
+                            .accessibilityLabel("上一张")
+                        }
+                        Spacer()
+                        if safeIndex < totalPages - 1 {
+                            Button { stepPage(by: 1) } label: {
+                                Image(systemName: "chevron.right")
+                                    .font(.title3.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 42, height: 42)
+                                    .floating(Circle(), onImage: true)
+                            }
+                            .buttonStyle(.plain)
+                            .opacity(hoveringCanvas ? 0.95 : 0.45)
+                            .accessibilityLabel("下一张")
+                        }
+                    }
+                    .padding(.horizontal, 18)
+                    .animation(.easeInOut(duration: 0.16), value: hoveringCanvas)
+                }
+
+                // Subtle zoom level pill when zoomed on macOS
+                if isZoomed {
+                    VStack {
+                        Spacer()
+                        Button {
+                            withAnimation(.snappy(duration: 0.22)) {
+                                zoomScale = 1.0
+                                panOffset = .zero
+                                isZoomed = false
+                            }
+                        } label: {
+                            Text("\(Int((zoomScale * 100).rounded()))% · 点击复原")
+                                .font(.caption.weight(.semibold))
+                                .monospacedDigit()
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 7)
+                                .floating(Capsule(), onImage: true)
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.bottom, 16)
+                    }
+                }
+            }
+            .frame(width: geo.size.width, height: geo.size.height)
+            .clipped()
+            .onHover { hoveringCanvas = $0 }
+        }
+        // macOS zoom keyboard shortcuts
+        .background {
+            Group {
+                Button("") { adjustZoom(by: 0.5) }
+                    .keyboardShortcut("=", modifiers: .command)
+                Button("") { adjustZoom(by: -0.5) }
+                    .keyboardShortcut("-", modifiers: .command)
+                Button("") {
+                    withAnimation(.snappy) {
+                        zoomScale = 1.0
+                        panOffset = .zero
+                        isZoomed = false
+                    }
+                }
+                .keyboardShortcut("0", modifiers: .command)
+            }
+            .opacity(0)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
+        .onAppear {
+            PhotoImageCache.shared.preheat(items: items, targetSize: CGSize(width: 1800, height: 1800))
+            preloadLiveForCurrent()
+        }
+        .onChange(of: items.map(\.id)) {
+            PhotoImageCache.shared.preheat(items: items, targetSize: CGSize(width: 1800, height: 1800))
+            resetTransientState()
+            preloadLiveForCurrent()
+        }
+        .onChange(of: currentIndex) {
+            resetTransientState()
+            preloadLiveForCurrent()
+        }
+        .onChange(of: deleteTrigger) { _, newVal in
+            guard newVal != lastDeleteTrigger, let item = activePhoto else { return }
+            lastDeleteTrigger = newVal
+            triggerDeleteAnimation(item)
+        }
+        .onChange(of: livePlayTrigger) { _, newVal in
+            guard newVal != lastLivePlayTrigger, let item = activePhoto, item.isLive else { return }
+            lastLivePlayTrigger = newVal
+            if isPlayingLive {
+                isPlayingLive = false
+            } else {
+                startLiveIfReady(for: item)
+            }
+        }
+        .onDisappear {
+            if let liveRequestID { PhotoImageCache.shared.cancel(liveRequestID) }
+            isPlayingLive = false
+        }
+    }
+
+    private func stepPage(by delta: Int) {
+        let next = min(max(0, safeIndex + delta), max(0, totalPages - 1))
+        if next != currentIndex {
+            withAnimation(.snappy(duration: 0.22)) {
+                currentIndex = next
+            }
+        }
+    }
+
+    private func toggleDoubleClickZoom() {
+        withAnimation(.snappy(duration: 0.22)) {
+            if zoomScale > 1.05 {
+                zoomScale = 1.0
+                panOffset = .zero
+                isZoomed = false
+            } else {
+                zoomScale = 2.5
+                isZoomed = true
+            }
+        }
+    }
+
+    private func adjustZoom(by delta: CGFloat) {
+        withAnimation(.snappy(duration: 0.18)) {
+            let next = max(1.0, min(5.0, zoomScale + delta))
+            zoomScale = next < 1.05 ? 1.0 : next
+            if zoomScale == 1.0 { panOffset = .zero }
+            isZoomed = zoomScale > 1.02
+        }
+    }
+
+    private func triggerDeleteAnimation(_ item: Media) {
+        isPlayingLive = false
+        withAnimation(.easeIn(duration: 0.2)) {
+            flyingOut = true
+        }
+        Task {
+            try? await Task.sleep(for: .milliseconds(210))
+            onSwipeDelete(item)
+            flyingOut = false
+            swipeUpOffset = 0
+        }
+    }
+
+    private func resetTransientState() {
+        zoomScale = 1.0
+        panOffset = .zero
+        swipeUpOffset = 0
+        flyingOut = false
+        isZoomed = false
+        isPlayingLive = false
+    }
+
+    private func preloadLiveForCurrent() {
+        if let liveRequestID {
+            PhotoImageCache.shared.cancel(liveRequestID)
+            self.liveRequestID = nil
+        }
+        loadedLivePhoto = nil
+        guard let item = activePhoto, item.isLive else { return }
+        if let cached = PhotoImageCache.shared.cachedLivePhoto(for: item.id) {
+            loadedLivePhoto = cached
+            return
+        }
+        let expectedID = item.id
+        liveRequestID = PhotoImageCache.shared.loadLivePhoto(for: item, targetSize: CGSize(width: 1800, height: 1800)) { live in
+            guard activePhoto?.id == expectedID else { return }
+            loadedLivePhoto = live
+        }
+    }
+
+    private func startLiveIfReady(for item: Media) {
+        if loadedLivePhoto != nil {
+            isPlayingLive = true
+        } else {
+            let expectedID = item.id
+            liveRequestID = PhotoImageCache.shared.loadLivePhoto(for: item, targetSize: CGSize(width: 1800, height: 1800)) { live in
+                guard activePhoto?.id == expectedID, let live else { return }
+                loadedLivePhoto = live
+                isPlayingLive = true
+            }
+        }
+    }
+}
+
+private struct MacInlineLivePhotoView: NSViewRepresentable {
+    let livePhoto: PHLivePhoto
+    @Binding var isPlaying: Bool
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(isPlaying: $isPlaying)
+    }
+
+    func makeNSView(context: Context) -> PHLivePhotoView {
+        let view = PHLivePhotoView()
+        view.contentMode = .aspectFit
+        view.isMuted = false
+        view.livePhoto = livePhoto
+        view.delegate = context.coordinator
+        return view
+    }
+
+    func updateNSView(_ nsView: PHLivePhotoView, context: Context) {
+        if nsView.livePhoto !== livePhoto {
+            nsView.livePhoto = livePhoto
+        }
+        if isPlaying && !context.coordinator.currentlyPlaying {
+            context.coordinator.currentlyPlaying = true
+            nsView.startPlayback(with: .full)
+        } else if !isPlaying && context.coordinator.currentlyPlaying {
+            context.coordinator.currentlyPlaying = false
+            nsView.stopPlayback()
+        }
+    }
+
+    final class Coordinator: NSObject, PHLivePhotoViewDelegate {
+        @Binding var isPlaying: Bool
+        var currentlyPlaying = false
+
+        init(isPlaying: Binding<Bool>) {
+            _isPlaying = isPlaying
+        }
+
+        nonisolated func livePhotoView(_ livePhotoView: PHLivePhotoView, willBeginPlaybackWith playbackStyle: PHLivePhotoViewPlaybackStyle) {
+            Task { @MainActor in
+                currentlyPlaying = true
+                if !isPlaying { isPlaying = true }
+            }
+        }
+
+        nonisolated func livePhotoView(_ livePhotoView: PHLivePhotoView, didEndPlaybackWith playbackStyle: PHLivePhotoViewPlaybackStyle) {
+            Task { @MainActor in
+                currentlyPlaying = false
+                if isPlaying { isPlaying = false }
+            }
+        }
+    }
+}
+#endif

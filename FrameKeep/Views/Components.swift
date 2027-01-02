@@ -2,12 +2,17 @@ import SwiftUI
 import PhotosUI
 import AVKit
 import ImageIO
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
 
 @MainActor
 final class PhotoImageCache {
     static let shared = PhotoImageCache()
 
-    private let cache = NSCache<NSString, UIImage>()
+    private let cache = NSCache<NSString, PlatformImage>()
     private let liveCache = NSCache<NSString, PHLivePhoto>()
     private let manager = PHCachingImageManager()
 
@@ -29,12 +34,11 @@ final class PhotoImageCache {
         return 2800
     }
 
-    func cachedImage(for id: String, targetSize: CGSize) -> UIImage? {
+    func cachedImage(for id: String, targetSize: CGSize) -> PlatformImage? {
         let b = bucket(for: targetSize)
         if let exact = cache.object(forKey: cacheKey(id: id, bucket: b)) {
             return exact
         }
-        // Fallback to higher resolution already cached
         if b < 1400, let med = cache.object(forKey: cacheKey(id: id, bucket: 1400)) {
             return med
         }
@@ -44,10 +48,9 @@ final class PhotoImageCache {
         return nil
     }
 
-    func store(_ image: UIImage, for id: String, targetSize: CGSize) {
+    func store(_ image: PlatformImage, for id: String, targetSize: CGSize) {
         let b = bucket(for: targetSize)
-        let cost = Int(image.size.width * image.size.height * image.scale * image.scale * 4)
-        cache.setObject(image, forKey: cacheKey(id: id, bucket: b), cost: max(1, cost))
+        cache.setObject(image, forKey: cacheKey(id: id, bucket: b), cost: image.estimatedByteCost)
     }
 
     func preheat(items: [Media], targetSize: CGSize) {
@@ -90,7 +93,7 @@ final class PhotoImageCache {
         for item: Media,
         targetSize: CGSize,
         contentMode: PHImageContentMode = .aspectFit,
-        completion: @escaping @MainActor (UIImage?, Bool) -> Void
+        completion: @escaping @MainActor (PlatformImage?, Bool) -> Void
     ) -> PHImageRequestID? {
         if let hit = cachedImage(for: item.id, targetSize: targetSize) {
             completion(hit, false)
@@ -98,7 +101,7 @@ final class PhotoImageCache {
         }
         guard let asset = item.asset else {
             let name = item.demoVideo ? "sample\(abs(item.id.hashValue) % 8).jpg" : item.id + ".jpg"
-            let img = UIImage(named: name)
+            let img = PlatformImage.bundledSample(named: name)
             if let img { store(img, for: item.id, targetSize: targetSize) }
             completion(img, false)
             return nil
@@ -186,7 +189,7 @@ final class PhotoImageCache {
 extension View {
     @ViewBuilder
     func floating<S: Shape>(_ shape: S, onImage: Bool = false) -> some View {
-        if #available(iOS 26.0, *) {
+        if #available(iOS 26.0, macOS 26.0, *) {
             if onImage {
                 self.glassEffect(.regular.tint(.black.opacity(0.32)).interactive(), in: shape)
             } else {
@@ -203,7 +206,7 @@ extension View {
 
     @ViewBuilder
     func callToAction() -> some View {
-        if #available(iOS 26.0, *) {
+        if #available(iOS 26.0, macOS 26.0, *) {
             self.buttonStyle(.glassProminent).controlSize(.large)
         } else {
             self.buttonStyle(.borderedProminent).controlSize(.large).buttonBorderShape(.capsule)
@@ -244,7 +247,7 @@ struct Picture: View {
     var backdrop = false
     var cornerRadius: CGFloat = 0
     var darkPlaceholder = false
-    @State private var photo: UIImage?
+    @State private var photo: PlatformImage?
     @State private var failed = false
     @State private var request: PHImageRequestID?
     @State private var token = UUID()
@@ -254,22 +257,22 @@ struct Picture: View {
             let size = geo.size
             ZStack {
                 if !fit {
-                    Color(.secondarySystemFill)
+                    Color.appSecondaryFill
                 }
                 if let photo {
                     if backdrop {
-                        Image(uiImage: photo).resizable().scaledToFill()
+                        Image(platformImage: photo).resizable().scaledToFill()
                             .frame(width: size.width, height: size.height)
                             .blur(radius: 26).overlay(.black.opacity(0.22))
                     }
                     if fit && cornerRadius > 0 {
-                        Image(uiImage: photo)
+                        Image(platformImage: photo)
                             .resizable()
                             .aspectRatio(contentMode: .fit)
                             .clipShape(.rect(cornerRadius: cornerRadius, style: .continuous))
                             .frame(maxWidth: size.width, maxHeight: size.height)
                     } else {
-                        Image(uiImage: photo)
+                        Image(platformImage: photo)
                             .resizable()
                             .aspectRatio(contentMode: fit ? .fit : .fill)
                             .frame(width: size.width, height: size.height)
@@ -280,7 +283,7 @@ struct Picture: View {
                     }.accessibilityLabel("重新载入")
                 } else if pixels > 500 {
                     RoundedRectangle(cornerRadius: max(cornerRadius, 16), style: .continuous)
-                        .fill(darkPlaceholder ? Color.white.opacity(0.06) : Color(.secondarySystemBackground))
+                        .fill(darkPlaceholder ? Color.white.opacity(0.06) : Color.appSecondaryBackground)
                         .overlay { ProgressView().tint(darkPlaceholder ? .white : nil) }
                 }
             }
@@ -345,6 +348,7 @@ struct SharePayload: Identifiable {
     let items: [Any]
 }
 
+#if os(iOS)
 struct ActivityShareSheet: UIViewControllerRepresentable {
     let items: [Any]
 
@@ -353,6 +357,39 @@ struct ActivityShareSheet: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+#else
+@MainActor
+enum MacShareService {
+    static func present(items: [Any]) {
+        guard !items.isEmpty,
+              let window = NSApp.keyWindow ?? NSApp.mainWindow,
+              let contentView = window.contentView else { return }
+        let picker = NSSharingServicePicker(items: items)
+        let mouseInWindow = window.mouseLocationOutsideOfEventStream
+        let point = contentView.convert(mouseInWindow, from: nil)
+        let clampedX = min(max(24, point.x), max(24, contentView.bounds.width - 24))
+        let clampedY = min(max(24, point.y), max(24, contentView.bounds.height - 24))
+        let rect = NSRect(x: clampedX, y: clampedY, width: 1, height: 1)
+        picker.show(relativeTo: rect, of: contentView, preferredEdge: .minY)
+    }
+}
+#endif
+
+extension View {
+    @ViewBuilder
+    func sharePresenter(payload: Binding<SharePayload?>) -> some View {
+        #if os(iOS)
+        self.sheet(item: payload) { ActivityShareSheet(items: $0.items) }
+        #else
+        self.onChange(of: payload.wrappedValue?.id) { _, _ in
+            if let items = payload.wrappedValue?.items {
+                MacShareService.present(items: items)
+                payload.wrappedValue = nil
+            }
+        }
+        #endif
+    }
 }
 
 struct BatchSizeSheet: View {
@@ -377,7 +414,6 @@ struct BatchSizeSheet: View {
             }
             .padding(.top, 8)
 
-            // Quick presets (QuLiu-style pill selector)
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 3), spacing: 10) {
                 ForEach(presets, id: \.self) { count in
                     let selected = draftCount == count
@@ -390,9 +426,9 @@ struct BatchSizeSheet: View {
                             .monospacedDigit()
                             .frame(maxWidth: .infinity)
                             .frame(height: 42)
-                            .foregroundStyle(selected ? Color(.systemBackground) : Color.primary)
+                            .foregroundStyle(selected ? Color.appBackground : Color.primary)
                             .background(
-                                selected ? Color.primary : Color(.tertiarySystemFill),
+                                selected ? Color.primary : Color.appTertiaryFill,
                                 in: Capsule()
                             )
                     }
@@ -401,7 +437,6 @@ struct BatchSizeSheet: View {
                 }
             }
 
-            // Custom count stepper + numeric input (1 ~ 100)
             HStack(spacing: 14) {
                 Text("自定义")
                     .font(.subheadline)
@@ -416,7 +451,7 @@ struct BatchSizeSheet: View {
                     Image(systemName: "minus")
                         .font(.subheadline.weight(.semibold))
                         .frame(width: 36, height: 36)
-                        .background(Color(.tertiarySystemFill), in: Circle())
+                        .background(Color.appTertiaryFill, in: Circle())
                 }
                 .buttonStyle(.plain)
                 .disabled(draftCount <= 1)
@@ -424,7 +459,8 @@ struct BatchSizeSheet: View {
 
                 HStack(spacing: 4) {
                     TextField("10", text: $textValue)
-                        .keyboardType(.numberPad)
+                        .numericKeyboardIfIOS()
+                        .textFieldStyle(.plain)
                         .multilineTextAlignment(.center)
                         .font(.headline.monospacedDigit())
                         .focused($fieldFocused)
@@ -445,7 +481,7 @@ struct BatchSizeSheet: View {
                 }
                 .padding(.horizontal, 12)
                 .frame(height: 38)
-                .background(Color(.tertiarySystemFill), in: Capsule())
+                .background(Color.appTertiaryFill, in: Capsule())
 
                 Button {
                     fieldFocused = false
@@ -454,7 +490,7 @@ struct BatchSizeSheet: View {
                     Image(systemName: "plus")
                         .font(.subheadline.weight(.semibold))
                         .frame(width: 36, height: 36)
-                        .background(Color(.tertiarySystemFill), in: Circle())
+                        .background(Color.appTertiaryFill, in: Circle())
                 }
                 .buttonStyle(.plain)
                 .disabled(draftCount >= 100)
@@ -470,7 +506,7 @@ struct BatchSizeSheet: View {
                         .frame(maxWidth: .infinity)
                         .frame(height: 46)
                         .foregroundStyle(.primary)
-                        .background(Color(.tertiarySystemFill), in: Capsule())
+                        .background(Color.appTertiaryFill, in: Capsule())
                 }
                 .buttonStyle(.plain)
 
@@ -483,7 +519,7 @@ struct BatchSizeSheet: View {
                         .font(.subheadline.weight(.semibold))
                         .frame(maxWidth: .infinity)
                         .frame(height: 46)
-                        .foregroundStyle(Color(.systemBackground))
+                        .foregroundStyle(Color.appBackground)
                         .background(Color.primary, in: Capsule())
                 }
                 .buttonStyle(.plain)
@@ -493,8 +529,12 @@ struct BatchSizeSheet: View {
         }
         .padding(.horizontal, 22)
         .padding(.vertical, 16)
+        #if os(macOS)
+        .frame(width: 400)
+        #else
         .presentationDetents([.height(320)])
         .presentationDragIndicator(.visible)
+        #endif
         .onAppear {
             setDraft(library.batchSize)
         }
@@ -563,17 +603,21 @@ struct DaySheetView: View {
                 }
             }
             .navigationTitle(anchor.day)
-            .navigationBarTitleDisplayMode(.inline)
+            .inlineNavigationTitle()
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItem(placement: .confirmationAction) {
                     Button("完成") { dismiss() }
                 }
             }
-            .fullScreenCover(item: $viewer) { Viewer(item: $0) }
+            .fullScreenModal(item: $viewer) { Viewer(item: $0) }
         }
+        #if os(macOS)
+        .frame(minWidth: 560, minHeight: 460)
+        #endif
     }
 }
 
+#if os(iOS)
 private struct LiveView: UIViewRepresentable {
     var photo: PHLivePhoto
     func makeUIView(context: Context) -> PHLivePhotoView {
@@ -597,13 +641,40 @@ private struct AnimatedView: UIViewRepresentable {
     }
     func updateUIView(_ uiView: UIImageView, context: Context) {}
 }
+#else
+private struct LiveView: NSViewRepresentable {
+    var photo: PHLivePhoto
+    func makeNSView(context: Context) -> PHLivePhotoView {
+        let view = PHLivePhotoView()
+        view.contentMode = .aspectFit
+        view.livePhoto = photo
+        view.startPlayback(with: .full)
+        return view
+    }
+    func updateNSView(_ nsView: PHLivePhotoView, context: Context) {}
+}
+
+private struct AnimatedView: NSViewRepresentable {
+    let image: NSImage
+    func makeNSView(context: Context) -> NSImageView {
+        let view = NSImageView(image: image)
+        view.imageScaling = .scaleProportionallyUpOrDown
+        view.animates = true
+        return view
+    }
+    func updateNSView(_ nsView: NSImageView, context: Context) {
+        nsView.image = image
+        nsView.animates = true
+    }
+}
+#endif
 
 struct Viewer: View {
     let item: Media
     @Environment(\.dismiss) private var dismiss
     @State private var player: AVPlayer?
     @State private var live: PHLivePhoto?
-    @State private var animation: UIImage?
+    @State private var animation: PlatformImage?
     @State private var request: PHImageRequestID?
     @State private var error = false
     @State private var zoom: CGFloat = 1
@@ -622,7 +693,7 @@ struct Viewer: View {
             } else if let animation {
                 AnimatedView(image: animation)
             } else {
-                Picture(item: item, pixels: 3600, fit: true)
+                Picture(item: item, pixels: 3600, fit: true, darkPlaceholder: true)
                     .scaleEffect(max(1, min(6, zoom * pinch)))
                     .offset(x: origin.width + drag.width, y: origin.height + drag.height)
                     .gesture(
@@ -665,13 +736,14 @@ struct Viewer: View {
         .safeAreaInset(edge: .top) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(item.day).font(.headline)
+                    Text(item.day).font(.headline).foregroundStyle(.white)
                     if !item.time.isEmpty {
-                        Text(item.time).font(.caption).foregroundStyle(.secondary)
+                        Text(item.time).font(.caption).foregroundStyle(.white.opacity(0.65))
                     }
                 }
                 Spacer()
                 MinimalIconButton(title: "关闭", icon: "xmark", onImage: true, size: 38) { dismiss() }
+                    .keyboardShortcut(.escape, modifiers: [])
             }
             .padding(.horizontal, 18).padding(.vertical, 8)
             .background(.black.opacity(0.65))
@@ -716,13 +788,18 @@ struct Viewer: View {
             options.isNetworkAccessAllowed = true
             request = manager.requestImageDataAndOrientation(for: asset, options: options) { data, _, _, _ in
                 Task.detached {
+                    #if os(iOS)
                     let image = data.flatMap(Self.decodeAnimation)
+                    #else
+                    let image = data.flatMap { NSImage(data: $0) }
+                    #endif
                     await MainActor.run { animation = image; error = image == nil }
                 }
             }
         }
     }
 
+    #if os(iOS)
     nonisolated private static func decodeAnimation(_ data: Data) -> UIImage? {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
         let count = CGImageSourceGetCount(source)
@@ -743,4 +820,5 @@ struct Viewer: View {
         }
         return UIImage.animatedImage(with: frames, duration: duration)
     }
+    #endif
 }

@@ -10,7 +10,6 @@ struct StatsView: View {
     @State private var confirmReset = false
 
     var body: some View {
-        @Bindable var library = library
         NavigationStack {
             ScrollView {
                 VStack(spacing: 18) {
@@ -28,12 +27,12 @@ struct StatsView: View {
                 }
                 .padding(.horizontal, 18)
                 .padding(.top, 8)
-                .frame(maxWidth: 680)
+                .frame(maxWidth: 700)
                 .frame(maxWidth: .infinity)
             }
-            .background(Color(.systemGroupedBackground).ignoresSafeArea())
+            .background(Color.appGroupedBackground.ignoresSafeArea())
             .navigationTitle("统计")
-            .navigationBarTitleDisplayMode(.large)
+            .largeNavigationTitle()
             .task(id: library.bin.map(\.id)) {
                 pendingBytes = await library.totalSize(for: library.bin)
             }
@@ -78,7 +77,7 @@ struct StatsView: View {
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 8).padding(.vertical, 3)
-                        .background(Color(.secondarySystemFill), in: Capsule())
+                        .background(Color.appSecondaryFill, in: Capsule())
                 } else if library.ledger.completedGroups > 0 {
                     Text("已完成 \(library.ledger.completedGroups) 组")
                         .font(.caption.weight(.medium))
@@ -106,7 +105,7 @@ struct StatsView: View {
             .accessibilityIdentifier("stats.hero")
         }
         .padding(20)
-        .background(Color(.secondarySystemGroupedBackground), in: .rect(cornerRadius: 22, style: .continuous))
+        .background(Color.appCardBackground, in: .rect(cornerRadius: 22, style: .continuous))
     }
 
     private func metricBlock(value: String, label: String) -> some View {
@@ -144,7 +143,7 @@ struct StatsView: View {
             )
         }
         .padding(20)
-        .background(Color(.secondarySystemGroupedBackground), in: .rect(cornerRadius: 22, style: .continuous))
+        .background(Color.appCardBackground, in: .rect(cornerRadius: 22, style: .continuous))
     }
 
     private func progressRow(icon: String, title: String, reviewed: Int, total: Int, deleted: Int) -> some View {
@@ -167,7 +166,7 @@ struct StatsView: View {
             }
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
-                    Capsule().fill(Color(.tertiarySystemFill))
+                    Capsule().fill(Color.appTertiaryFill)
                     Capsule()
                         .fill(Color.primary.opacity(0.85))
                         .frame(width: max(ratio > 0 ? 6 : 0, geo.size.width * ratio))
@@ -213,7 +212,7 @@ struct StatsView: View {
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.secondary)
                                 .frame(width: 56, height: 56)
-                                .background(Color(.tertiarySystemFill), in: .rect(cornerRadius: 10, style: .continuous))
+                                .background(Color.appTertiaryFill, in: .rect(cornerRadius: 10, style: .continuous))
                         }
                     }
                 }
@@ -227,7 +226,7 @@ struct StatsView: View {
                             .frame(maxWidth: .infinity)
                             .frame(height: 44)
                             .foregroundStyle(.primary)
-                            .background(Color(.tertiarySystemFill), in: Capsule())
+                            .background(Color.appTertiaryFill, in: Capsule())
                     }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("stats.openTrash")
@@ -249,7 +248,7 @@ struct StatsView: View {
             }
         }
         .padding(20)
-        .background(Color(.secondarySystemGroupedBackground), in: .rect(cornerRadius: 22, style: .continuous))
+        .background(Color.appCardBackground, in: .rect(cornerRadius: 22, style: .continuous))
     }
 
     // MARK: - Preferences Card
@@ -310,7 +309,7 @@ struct StatsView: View {
             }
             .padding(.horizontal, 18).padding(.vertical, 12)
         }
-        .background(Color(.secondarySystemGroupedBackground), in: .rect(cornerRadius: 22, style: .continuous))
+        .background(Color.appCardBackground, in: .rect(cornerRadius: 22, style: .continuous))
     }
 
     // MARK: - Library & Reset Card
@@ -335,6 +334,7 @@ struct StatsView: View {
                 }
                 .padding(.horizontal, 18).padding(.vertical, 14)
 
+                #if os(iOS)
                 if library.status == .limited {
                     Divider().padding(.leading, 18)
                     Button {
@@ -349,6 +349,7 @@ struct StatsView: View {
                     }
                     .buttonStyle(.plain)
                 }
+                #endif
 
                 Divider().padding(.leading, 18)
                 Button {
@@ -379,13 +380,15 @@ struct StatsView: View {
             }
             .buttonStyle(.plain)
         }
-        .background(Color(.secondarySystemGroupedBackground), in: .rect(cornerRadius: 22, style: .continuous))
+        .background(Color.appCardBackground, in: .rect(cornerRadius: 22, style: .continuous))
     }
 
+    #if os(iOS)
     private func chooseMore() {
         guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first,
               var controller = scene.keyWindow?.rootViewController else { return }
         while let next = controller.presentedViewController { controller = next }
         PHPhotoLibrary.shared().presentLimitedLibraryPicker(from: controller)
     }
+    #endif
 }

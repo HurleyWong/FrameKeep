@@ -1,7 +1,11 @@
 import Photos
 import Foundation
-import UIKit
 import AVFoundation
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
 
 final class PhotoObserver: NSObject, PHPhotoLibraryChangeObserver {
     let update: @Sendable () -> Void
@@ -74,7 +78,7 @@ enum PhotoService {
     static func loadShareItems(for item: Media) async -> [Any] {
         guard let asset = item.asset else {
             let imageName = item.demoVideo ? "sample\(abs(item.id.hashValue) % 8).jpg" : "\(item.id).jpg"
-            if let image = UIImage(named: imageName) {
+            if let image = PlatformImage.bundledSample(named: imageName) {
                 return [image]
             }
             return []
@@ -93,7 +97,7 @@ enum PhotoService {
         }
     }
 
-    private static func loadFullImage(for asset: PHAsset) async -> UIImage? {
+    private static func loadFullImage(for asset: PHAsset) async -> PlatformImage? {
         await withCheckedContinuation { continuation in
             let options = PHImageRequestOptions()
             options.isNetworkAccessAllowed = true
@@ -103,7 +107,7 @@ enum PhotoService {
             PHImageManager.default().requestImageDataAndOrientation(for: asset, options: options) { data, _, _, _ in
                 guard !resumed else { return }
                 resumed = true
-                if let data, let image = UIImage(data: data) {
+                if let data, let image = PlatformImage.fromData(data) {
                     continuation.resume(returning: image)
                 } else {
                     continuation.resume(returning: nil)

@@ -15,29 +15,32 @@ struct PhotoHomeView: View {
         let packs = library.photoPacks
         let safeFocus = packs.isEmpty ? 0 : min(focusedIndex, packs.count - 1)
 
-        VStack(spacing: 0) {
-            topBar
-
-            if packs.isEmpty {
-                emptyState
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+        ZStack {
+            #if os(macOS)
+            if let packID = selectedPackID {
+                PhotoBatchView(
+                    initialPackID: packID,
+                    onClose: {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            selectedPackID = nil
+                        }
+                    }
+                )
+                .transition(.opacity)
             } else {
-                fanCarousel(packs: packs, safeFocus: safeFocus)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                bottomIndicator(packs: packs, safeFocus: safeFocus)
+                homeContent(packs: packs, safeFocus: safeFocus)
+                    .transition(.opacity)
             }
+            #else
+            homeContent(packs: packs, safeFocus: safeFocus)
+            #endif
         }
         .background(Color.black.ignoresSafeArea())
         .environment(\.colorScheme, .dark)
-        .toolbarColorScheme(.dark, for: .tabBar)
+        .darkTabBarChrome()
         .sensoryFeedback(.selection, trigger: selectionTrigger)
         .onAppear {
-            if packs.count == 3 {
-                focusedIndex = 1
-            } else {
-                focusedIndex = 0
-            }
+            focusedIndex = packs.count == 3 ? 1 : 0
             preheatCovers(packs: packs)
         }
         .onChange(of: library.packsToken) {
@@ -52,6 +55,7 @@ struct PhotoHomeView: View {
                 focusedIndex = newCount - 1
             }
         }
+        #if os(iOS)
         .fullScreenCover(
             isPresented: Binding(
                 get: { selectedPackID != nil },
@@ -67,6 +71,7 @@ struct PhotoHomeView: View {
                 .modifier(FailureAlert())
             }
         }
+        #endif
         .sheet(isPresented: $showTrashSheet) {
             TrashSheetView().modifier(FailureAlert())
         }
@@ -74,6 +79,62 @@ struct PhotoHomeView: View {
             BatchSizeSheet()
                 .preferredColorScheme(.dark)
         }
+    }
+
+    private func homeContent(packs: [PhotoAlbumPack], safeFocus: Int) -> some View {
+        VStack(spacing: 0) {
+            topBar
+
+            if packs.isEmpty {
+                emptyState
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                fanCarousel(packs: packs, safeFocus: safeFocus)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                bottomIndicator(packs: packs, safeFocus: safeFocus)
+            }
+        }
+        // Keyboard navigation for iPad Magic Keyboard & macOS
+        .background {
+            Group {
+                Button("") { moveFocus(by: -1, count: packs.count) }
+                    .keyboardShortcut(.leftArrow, modifiers: [])
+                Button("") { moveFocus(by: 1, count: packs.count) }
+                    .keyboardShortcut(.rightArrow, modifiers: [])
+                Button("") {
+                    if packs.indices.contains(safeFocus) {
+                        openPack(packs[safeFocus].id)
+                    }
+                }
+                .keyboardShortcut(.return, modifiers: [])
+            }
+            .opacity(0)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
+    }
+
+    private func moveFocus(by delta: Int, count: Int) {
+        guard count > 0 else { return }
+        let next = min(max(0, focusedIndex + delta), count - 1)
+        if next != focusedIndex {
+            selectionTrigger += 1
+            withAnimation(.spring(response: 0.34, dampingFraction: 0.84)) {
+                focusedIndex = next
+            }
+        }
+    }
+
+    private func openPack(_ id: UUID) {
+        selectionTrigger += 1
+        #if os(macOS)
+        withAnimation(.easeInOut(duration: 0.2)) {
+            selectedPackID = id
+        }
+        #else
+        selectedPackID = id
+        #endif
     }
 
     // MARK: - Minimal Top Bar
@@ -124,6 +185,8 @@ struct PhotoHomeView: View {
                 .frame(height: 36)
                 .floating(Capsule(), onImage: true)
             }
+            .menuStyle(.button)
+            .buttonStyle(.plain)
             .tint(.white)
             .accessibilityIdentifier("photo.sortMenu")
 
@@ -179,51 +242,59 @@ struct PhotoHomeView: View {
             .accessibilityIdentifier("photo.shufflePacks")
             .accessibilityLabel("换三组相册")
         }
-        .padding(.horizontal, 18)
+        .padding(.horizontal, 20)
         .padding(.top, 8)
         .padding(.bottom, 6)
     }
 
-    // MARK: - QuLiu Horizontal 3-Card Fan Carousel
+    // MARK: - Responsive QuLiu 3-Card Fan Carousel (iPhone + Wide iPadOS & macOS)
 
     private func fanCarousel(packs: [PhotoAlbumPack], safeFocus: Int) -> some View {
         GeometryReader { geo in
             let w = geo.size.width
             let h = geo.size.height
-            let cardW = min(w * 0.72, h * 0.58, 320)
-            let cardH = min(h * 0.80, cardW * 1.42)
-            let step = cardW * 0.88
+            let isWide = w >= 680
+
+            // On iPad & macOS wide displays, show all 3 full cards cleanly side by side in a studio fan
+            let cardW: CGFloat = isWide
+                ? min(w * 0.31, h * 0.54, 320)
+                : min(w * 0.72, h * 0.58, 320)
+            let cardH: CGFloat = isWide
+                ? min(h * 0.76, cardW * 1.36)
+                : min(h * 0.80, cardW * 1.42)
+            let step: CGFloat = isWide ? cardW * 0.96 : cardW * 0.88
+            let tiltDegrees: Double = isWide ? 5.5 : 7.5
             let fractionalOffset = dragOffset / max(1, step)
 
             ZStack {
                 ForEach(Array(packs.enumerated()), id: \.element.id) { idx, pack in
                     let photos = library.items(in: pack.id)
                     if let cover = photos.first {
-                        // Relative position around center (-1 = left, 0 = center, +1 = right)
                         let relative = CGFloat(idx - safeFocus) + fractionalOffset
                         let absRel = abs(relative)
-                        let scale = max(0.80, 1.0 - absRel * 0.13)
-                        let angle = reduceMotion ? 0.0 : Double(relative) * 7.5
+                        let scale = max(0.82, 1.0 - absRel * (isWide ? 0.11 : 0.13))
+                        let angle = reduceMotion ? 0.0 : Double(relative) * tiltDegrees
                         let xOffset = relative * step
-                        let yOffset = reduceMotion ? 0.0 : min(28, absRel * 18)
-                        let cardOpacity = max(0.45, 1.0 - absRel * 0.34)
+                        let yOffset = reduceMotion ? 0.0 : min(28, absRel * (isWide ? 16 : 18))
+                        let cardOpacity = max(0.50, 1.0 - absRel * (isWide ? 0.24 : 0.34))
                         let isFocused = idx == safeFocus
 
                         AlbumFanCard(
                             cover: cover,
                             count: photos.count,
                             subtitle: pack.subtitle,
-                            isFocused: isFocused,
+                            isFocused: isFocused || isWide,
+                            showEnterArrow: isFocused,
                             width: cardW,
                             height: cardH
                         )
                         .contentShape(.rect(cornerRadius: 26, style: .continuous))
                         .onTapGesture {
                             guard abs(dragOffset) < 6 else { return }
-                            selectionTrigger += 1
                             if isFocused {
-                                selectedPackID = pack.id
+                                openPack(pack.id)
                             } else {
+                                selectionTrigger += 1
                                 withAnimation(.spring(response: 0.34, dampingFraction: 0.84)) {
                                     focusedIndex = idx
                                 }
@@ -241,10 +312,10 @@ struct PhotoHomeView: View {
                         .accessibilityValue(isFocused ? "已选中" : "未选中")
                         .accessibilityHint(isFocused ? "轻点进入整理，左右滑动切换相册" : "轻点切换到中间")
                         .accessibilityAction {
-                            selectionTrigger += 1
                             if isFocused {
-                                selectedPackID = pack.id
+                                openPack(pack.id)
                             } else {
+                                selectionTrigger += 1
                                 withAnimation(.spring(response: 0.34, dampingFraction: 0.84)) {
                                     focusedIndex = idx
                                 }
@@ -298,9 +369,15 @@ struct PhotoHomeView: View {
             }
 
             HStack(spacing: 12) {
+                #if os(macOS)
+                Text("← → 或拖拽切换相册 · 点击进入整理")
+                    .font(.caption)
+                    .foregroundStyle(.white.opacity(0.4))
+                #else
                 Text("左右切换相册 · 轻点开始整理")
                     .font(.caption)
                     .foregroundStyle(.white.opacity(0.4))
+                #endif
 
                 Button {
                     selectionTrigger += 1
@@ -383,6 +460,7 @@ private struct AlbumFanCard: View {
     let count: Int
     let subtitle: String?
     let isFocused: Bool
+    let showEnterArrow: Bool
     let width: CGFloat
     let height: CGFloat
 
@@ -416,11 +494,13 @@ private struct AlbumFanCard: View {
                             .monospacedDigit()
                     }
                     Spacer()
-                    Image(systemName: "arrow.up.right")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 34, height: 34)
-                        .background(.white.opacity(0.18), in: Circle())
+                    if showEnterArrow {
+                        Image(systemName: "arrow.up.right")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 34, height: 34)
+                            .background(.white.opacity(0.18), in: Circle())
+                    }
                 }
                 .padding(.horizontal, 18)
                 .padding(.bottom, 18)
@@ -431,8 +511,8 @@ private struct AlbumFanCard: View {
         .clipShape(.rect(cornerRadius: cornerRadius, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                .stroke(.white.opacity(isFocused ? 0.18 : 0.08), lineWidth: 0.8)
+                .stroke(.white.opacity(showEnterArrow ? 0.18 : 0.08), lineWidth: 0.8)
         )
-        .shadow(color: .black.opacity(isFocused ? 0.65 : 0.40), radius: isFocused ? 26 : 14, y: 14)
+        .shadow(color: .black.opacity(showEnterArrow ? 0.65 : 0.40), radius: showEnterArrow ? 26 : 14, y: 14)
     }
 }

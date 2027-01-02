@@ -1,14 +1,25 @@
 import SwiftUI
 import Photos
 import AVFoundation
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
 
 struct VideoFeedView: View {
     @Environment(Library.self) private var library
     @Environment(\.scenePhase) private var scenePhase
 
     @State private var activeVideoID: String?
+    #if os(macOS)
+    @State private var safeInsets = EdgeInsets(top: 12, leading: 0, bottom: 16, trailing: 0)
+    #else
     @State private var safeInsets = EdgeInsets(top: 59, leading: 0, bottom: 84, trailing: 0)
+    #endif
+    @State private var containerSize = CGSize(width: 393, height: 852)
     @State private var muted = false
+    @State private var pauseToggleTrigger = UUID()
     @State private var sharePayload: SharePayload?
     @State private var sharingID: String?
     @State private var showTrashSheet = false
@@ -25,6 +36,8 @@ struct VideoFeedView: View {
 
     var body: some View {
         let videos = library.videoFeed
+        let activeID = activeVideoID ?? videos.first?.id
+        let activeVideo = activeID.flatMap { id in videos.first { $0.id == id } }
 
         ZStack {
             Color.black.ignoresSafeArea()
@@ -35,14 +48,16 @@ struct VideoFeedView: View {
                 ScrollView(.vertical) {
                     LazyVStack(spacing: 0) {
                         ForEach(videos) { item in
-                            let currentPage = (activeVideoID ?? videos.first?.id) == item.id
+                            let currentPage = activeID == item.id
                             VideoFeedPage(
                                 item: item,
                                 isCurrentPage: currentPage,
                                 isActive: isVisibleAndActive && currentPage,
                                 muted: muted,
+                                pauseToggleTrigger: pauseToggleTrigger,
                                 isFavorite: library.favorites.contains(item.id),
                                 isSharing: sharingID == item.id,
+                                containerSize: containerSize,
                                 safeTop: safeInsets.top,
                                 safeBottom: safeInsets.bottom,
                                 onLike: { toggleFavorite(item) },
@@ -65,14 +80,18 @@ struct VideoFeedView: View {
         .overlay {
             GeometryReader { safeGeo in
                 Color.clear
-                    .onAppear { safeInsets = safeGeo.safeAreaInsets }
+                    .onAppear {
+                        safeInsets = safeGeo.safeAreaInsets
+                        containerSize = safeGeo.size
+                    }
                     .onChange(of: safeGeo.safeAreaInsets) { _, new in safeInsets = new }
+                    .onChange(of: safeGeo.size) { _, new in containerSize = new }
             }
             .allowsHitTesting(false)
         }
         .overlay(alignment: .top) {
             VStack(spacing: 10) {
-                topBar
+                topBar(videos: videos, activeID: activeID)
                     .padding(.top, 8)
                     .padding(.horizontal, 18)
 
@@ -82,8 +101,30 @@ struct VideoFeedView: View {
                 }
             }
         }
+        // Keyboard navigation for iPad Magic Keyboard & macOS
+        .background {
+            Group {
+                Button("") { stepVideo(by: -1, in: videos, activeID: activeID) }
+                    .keyboardShortcut(.upArrow, modifiers: [])
+                Button("") { stepVideo(by: 1, in: videos, activeID: activeID) }
+                    .keyboardShortcut(.downArrow, modifiers: [])
+                Button("") { pauseToggleTrigger = UUID() }
+                    .keyboardShortcut(.space, modifiers: [])
+                Button("") { muted.toggle() }
+                    .keyboardShortcut("m", modifiers: [])
+                Button("") { if let activeVideo { toggleFavorite(activeVideo) } }
+                    .keyboardShortcut("l", modifiers: [])
+                Button("") { if let activeVideo { deleteVideo(activeVideo, in: videos) } }
+                    .keyboardShortcut(.delete, modifiers: [])
+                Button("") { if library.canUndo { undoLast() } }
+                    .keyboardShortcut("z", modifiers: .command)
+            }
+            .opacity(0)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
         .environment(\.colorScheme, .dark)
-        .toolbarColorScheme(.dark, for: .tabBar)
+        .darkTabBarChrome()
         .sensoryFeedback(.impact(weight: .medium), trigger: impactTrigger)
         .sensoryFeedback(.selection, trigger: selectionTrigger)
         .onAppear {
@@ -108,14 +149,25 @@ struct VideoFeedView: View {
                 activeVideoID = newIDs.first
             }
         }
-        .sheet(item: $sharePayload) { ActivityShareSheet(items: $0.items) }
+        .sharePresenter(payload: $sharePayload)
         .sheet(isPresented: $showTrashSheet) { TrashSheetView().modifier(FailureAlert()) }
         .sheet(item: $dayAnchor) { DaySheetView(anchor: $0) }
     }
 
+    private func stepVideo(by delta: Int, in videos: [Media], activeID: String?) {
+        guard !videos.isEmpty else { return }
+        let idx = activeID.flatMap { id in videos.firstIndex { $0.id == id } } ?? 0
+        let next = min(max(0, idx + delta), videos.count - 1)
+        if next != idx {
+            withAnimation(.snappy(duration: 0.28)) {
+                activeVideoID = videos[next].id
+            }
+        }
+    }
+
     // MARK: - Top Overlay Bar
 
-    private var topBar: some View {
+    private func topBar(videos: [Media], activeID: String?) -> some View {
         @Bindable var library = library
         return HStack(spacing: 10) {
             Menu {
@@ -139,9 +191,38 @@ struct VideoFeedView: View {
                 .frame(height: 36)
                 .floating(Capsule(), onImage: true)
             }
+            .menuStyle(.button)
+            .buttonStyle(.plain)
+            .tint(.white)
             .accessibilityIdentifier("video.sortMenu")
 
             Spacer()
+
+            #if os(macOS)
+            if videos.count > 1 {
+                HStack(spacing: 6) {
+                    Button { stepVideo(by: -1, in: videos, activeID: activeID) } label: {
+                        Image(systemName: "chevron.up")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 32, height: 32)
+                            .floating(Circle(), onImage: true)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("上一个视频")
+
+                    Button { stepVideo(by: 1, in: videos, activeID: activeID) } label: {
+                        Image(systemName: "chevron.down")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 32, height: 32)
+                            .floating(Circle(), onImage: true)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("下一个视频")
+                }
+            }
+            #endif
 
             Button {
                 muted.toggle()
@@ -218,8 +299,10 @@ struct VideoFeedView: View {
     // MARK: - Actions
 
     private func configureAudioSession() {
+        #if os(iOS)
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback, options: [])
         try? AVAudioSession.sharedInstance().setActive(true)
+        #endif
     }
 
     private func toggleFavorite(_ item: Media) {
@@ -289,8 +372,10 @@ private struct VideoFeedPage: View {
     let isCurrentPage: Bool
     let isActive: Bool
     let muted: Bool
+    let pauseToggleTrigger: UUID
     let isFavorite: Bool
     let isSharing: Bool
+    let containerSize: CGSize
     let safeTop: CGFloat
     let safeBottom: CGFloat
     let onLike: () -> Void
@@ -308,18 +393,24 @@ private struct VideoFeedPage: View {
     @State private var showHeartBurst = false
     @State private var endObserver: NSObjectProtocol?
 
+    /// Smart full-bleed fill: fills iPhone portrait screens with portrait videos,
+    /// while keeping portrait videos cleanly uncropped on landscape iPads & macOS windows.
+    private var shouldFillScreen: Bool {
+        let containerRatio = containerSize.width / max(1, containerSize.height)
+        return abs(item.aspectRatio - containerRatio) < 0.35
+    }
+
     var body: some View {
         ZStack {
             Color.black
 
-            // Poster thumbnail underneath while AVPlayer loads
-            Picture(item: item, pixels: 1200, fit: item.aspectRatio > 1.05)
+            Picture(item: item, pixels: 1200, fit: !shouldFillScreen)
                 .ignoresSafeArea()
 
             if let player {
                 ShortVideoPlayerSurface(
                     player: player,
-                    fillScreen: item.aspectRatio <= 1.05
+                    fillScreen: shouldFillScreen
                 )
                 .ignoresSafeArea()
             } else if item.demoVideo {
@@ -348,7 +439,7 @@ private struct VideoFeedPage: View {
                     startPoint: .top,
                     endPoint: .bottom
                 )
-                .frame(height: max(110, safeTop + 70))
+                .frame(height: max(96, safeTop + 64))
 
                 Spacer()
 
@@ -357,11 +448,11 @@ private struct VideoFeedPage: View {
                     startPoint: .top,
                     endPoint: .bottom
                 )
-                .frame(height: 230)
+                .frame(height: 220)
             }
             .allowsHitTesting(false)
 
-            // Center state indicators (paused / loading / heart burst)
+            // Center state indicators
             if showHeartBurst {
                 Image(systemName: "heart.fill")
                     .font(.system(size: 84))
@@ -442,8 +533,8 @@ private struct VideoFeedPage: View {
                     }
                     .accessibilityHidden(!isCurrentPage)
                 }
-                .padding(.trailing, 14)
-                .padding(.bottom, max(136, safeBottom + 126))
+                .padding(.trailing, containerSize.width >= 680 ? 24 : 14)
+                .padding(.bottom, max(120, safeBottom + 122))
             }
 
             // Bottom-left metadata + smooth 60fps CALayer progress bar
@@ -519,6 +610,9 @@ private struct VideoFeedPage: View {
             } else {
                 teardownPlayer()
             }
+        }
+        .onChange(of: pauseToggleTrigger) {
+            if isActive { togglePlayPause() }
         }
         .onChange(of: muted) { _, isMuted in
             player?.isMuted = isMuted
@@ -628,8 +722,9 @@ private struct VideoFeedPage: View {
     }
 }
 
-// MARK: - 60fps Zero-Flicker CALayer Video Progress Bar
+// MARK: - 60fps Zero-Flicker CALayer Video Progress Bar & Player Surface
 
+#if os(iOS)
 private struct SmoothVideoProgressBar: UIViewRepresentable {
     let player: AVPlayer?
     let isActive: Bool
@@ -673,9 +768,7 @@ private struct SmoothVideoProgressBar: UIViewRepresentable {
 
         required init?(coder: NSCoder) { fatalError() }
 
-        deinit {
-            stop()
-        }
+        deinit { stop() }
 
         override func layoutSubviews() {
             super.layoutSubviews()
@@ -790,3 +883,174 @@ private struct ShortVideoPlayerSurface: UIViewRepresentable {
         var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
     }
 }
+
+#else
+
+private struct SmoothVideoProgressBar: NSViewRepresentable {
+    let player: AVPlayer?
+    let isActive: Bool
+    let fallbackDuration: TimeInterval
+    let demoProgress: Double?
+
+    func makeNSView(context: Context) -> MacProgressBarView {
+        let view = MacProgressBarView()
+        view.update(player: player, isActive: isActive, fallbackDuration: fallbackDuration, demoProgress: demoProgress)
+        return view
+    }
+
+    func updateNSView(_ nsView: MacProgressBarView, context: Context) {
+        nsView.update(player: player, isActive: isActive, fallbackDuration: fallbackDuration, demoProgress: demoProgress)
+    }
+
+    static func dismantleNSView(_ nsView: MacProgressBarView, coordinator: ()) {
+        nsView.stop()
+    }
+
+    final class MacProgressBarView: NSView {
+        private let trackLayer = CALayer()
+        private let fillLayer = CALayer()
+        private weak var player: AVPlayer?
+        private var timer: Timer?
+        private var fallbackDuration: TimeInterval = 0
+        private var lastValidDuration: TimeInterval = 0
+        private var currentFraction: CGFloat = 0
+
+        override init(frame frameRect: NSRect) {
+            super.init(frame: frameRect)
+            wantsLayer = true
+            layer?.backgroundColor = NSColor.clear.cgColor
+            trackLayer.backgroundColor = NSColor.white.withAlphaComponent(0.24).cgColor
+            fillLayer.backgroundColor = NSColor.white.withAlphaComponent(0.92).cgColor
+            layer?.addSublayer(trackLayer)
+            layer?.addSublayer(fillLayer)
+        }
+
+        required init?(coder: NSCoder) { fatalError() }
+
+        deinit { stop() }
+
+        override func layout() {
+            super.layout()
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            let radius = bounds.height / 2
+            trackLayer.frame = bounds
+            trackLayer.cornerRadius = radius
+            fillLayer.cornerRadius = radius
+            applyFillWidth(currentFraction)
+            CATransaction.commit()
+        }
+
+        func update(player: AVPlayer?, isActive: Bool, fallbackDuration: TimeInterval, demoProgress: Double?) {
+            let playerChanged = self.player !== player
+            self.player = player
+            self.fallbackDuration = fallbackDuration
+
+            if playerChanged {
+                lastValidDuration = fallbackDuration
+                currentFraction = CGFloat(demoProgress ?? 0)
+                applyFillWidth(currentFraction)
+            }
+
+            if let demoProgress, player == nil {
+                stop()
+                currentFraction = CGFloat(demoProgress)
+                applyFillWidth(currentFraction)
+                return
+            }
+
+            if isActive, player != nil {
+                start()
+            } else {
+                stop()
+                if player == nil {
+                    currentFraction = 0
+                    applyFillWidth(0)
+                }
+            }
+        }
+
+        private func start() {
+            guard timer == nil else { return }
+            let t = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+                Task { @MainActor in self?.tick() }
+            }
+            RunLoop.main.add(t, forMode: .common)
+            timer = t
+        }
+
+        func stop() {
+            timer?.invalidate()
+            timer = nil
+        }
+
+        @MainActor
+        private func tick() {
+            guard let player else { return }
+            let itemDuration = player.currentItem?.duration.seconds ?? .nan
+            if itemDuration.isFinite && itemDuration > 0.05 {
+                lastValidDuration = itemDuration
+            }
+            let total = lastValidDuration > 0.05 ? lastValidDuration : fallbackDuration
+            guard total > 0.05 else { return }
+            let cur = player.currentTime().seconds
+            guard cur.isFinite && cur >= 0 else { return }
+            let fraction = CGFloat(min(1.0, max(0.0, cur / total)))
+            currentFraction = fraction
+            applyFillWidth(fraction)
+        }
+
+        private func applyFillWidth(_ fraction: CGFloat) {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            fillLayer.frame = CGRect(
+                x: 0,
+                y: 0,
+                width: bounds.width * min(1, max(0, fraction)),
+                height: bounds.height
+            )
+            CATransaction.commit()
+        }
+    }
+}
+
+private struct ShortVideoPlayerSurface: NSViewRepresentable {
+    let player: AVPlayer
+    let fillScreen: Bool
+
+    func makeNSView(context: Context) -> MacPlayerLayerView {
+        let view = MacPlayerLayerView()
+        view.playerLayer.player = player
+        view.playerLayer.videoGravity = fillScreen ? .resizeAspectFill : .resizeAspect
+        return view
+    }
+
+    func updateNSView(_ nsView: MacPlayerLayerView, context: Context) {
+        if nsView.playerLayer.player !== player {
+            nsView.playerLayer.player = player
+        }
+        nsView.playerLayer.videoGravity = fillScreen ? .resizeAspectFill : .resizeAspect
+    }
+
+    final class MacPlayerLayerView: NSView {
+        let playerLayer = AVPlayerLayer()
+
+        override init(frame frameRect: NSRect) {
+            super.init(frame: frameRect)
+            wantsLayer = true
+            layer?.backgroundColor = NSColor.black.cgColor
+            layer?.addSublayer(playerLayer)
+        }
+
+        required init?(coder: NSCoder) { fatalError() }
+
+        override func layout() {
+            super.layout()
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            playerLayer.frame = bounds
+            CATransaction.commit()
+        }
+    }
+}
+#endif

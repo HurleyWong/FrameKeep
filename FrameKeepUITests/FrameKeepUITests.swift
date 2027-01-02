@@ -19,10 +19,16 @@ final class FrameKeepUITests: XCTestCase {
         add(attachment)
     }
 
+    private func tabButton(_ title: String) -> XCUIElement {
+        let classic = app.tabBars.buttons[title]
+        if classic.exists { return classic }
+        return app.buttons[title].firstMatch
+    }
+
     func testThreeRandomAlbumsAndBlackPhotoBrowse() {
-        XCTAssertTrue(app.tabBars.buttons["照片"].exists)
-        XCTAssertTrue(app.tabBars.buttons["视频"].exists)
-        XCTAssertTrue(app.tabBars.buttons["统计"].exists)
+        XCTAssertTrue(tabButton("照片").exists)
+        XCTAssertTrue(tabButton("视频").exists)
+        XCTAssertTrue(tabButton("统计").exists)
 
         // Photo home shows 3 random albums in horizontal fan (center = index 1)
         let pack0 = app.buttons["photo.pack.0"]
@@ -121,7 +127,7 @@ final class FrameKeepUITests: XCTestCase {
     }
 
     func testVideoFeedRightRailAndStatsFlow() {
-        app.tabBars.buttons["视频"].tap()
+        tabButton("视频").tap()
         XCTAssertTrue(app.buttons["video.like"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["video.share"].exists)
         XCTAssertTrue(app.buttons["video.delete"].exists)
@@ -130,7 +136,7 @@ final class FrameKeepUITests: XCTestCase {
         app.buttons["video.like"].tap()
         app.buttons["video.delete"].tap()
 
-        app.tabBars.buttons["统计"].tap()
+        tabButton("统计").tap()
         XCTAssertTrue(app.buttons["stats.openTrash"].waitForExistence(timeout: 5))
         capture("Stats")
 

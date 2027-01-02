@@ -236,7 +236,7 @@ final class Library {
                 at: file.deletingLastPathComponent(),
                 withIntermediateDirectories: true
             )
-            try JSONEncoder().encode(ledger).write(to: file, options: [.atomic, .completeFileProtection])
+            try JSONEncoder().encode(ledger).write(to: file, options: PlatformSystem.fileWriteOptions)
         } catch {
             self.error = "进度保存失败，请检查可用存储空间。"
         }

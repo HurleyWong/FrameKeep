@@ -63,6 +63,14 @@ struct TrashSheetView: View {
                                     .contentShape(Rectangle())
                                     .onTapGesture { toggle(item.id) }
                                     .onLongPressGesture { viewer = item }
+                                    .contextMenu {
+                                        Button("预览", systemImage: "arrow.up.left.and.arrow.down.right") {
+                                            viewer = item
+                                        }
+                                        Button("恢复", systemImage: "arrow.uturn.backward") {
+                                            library.restore([item.id])
+                                        }
+                                    }
                                     .accessibilityElement(children: .ignore)
                                     .accessibilityLabel("\(item.isVideo ? "视频" : "照片")，\(item.day) \(item.time)")
                                     .accessibilityIdentifier("binItem")
@@ -106,9 +114,9 @@ struct TrashSheetView: View {
                 }
             }
             .navigationTitle("待删除 (\(items.count))")
-            .navigationBarTitleDisplayMode(.inline)
+            .inlineNavigationTitle()
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
+                ToolbarItem(placement: .cancellationAction) {
                     if !ids.isEmpty {
                         Button(chosen == ids ? "取消全选" : "全选") {
                             selected = chosen == ids ? [] : ids
@@ -116,7 +124,7 @@ struct TrashSheetView: View {
                         .accessibilityIdentifier("selectAll")
                     }
                 }
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItem(placement: .confirmationAction) {
                     Button("完成") { dismiss() }
                         .accessibilityIdentifier("bin.close")
                 }
@@ -128,7 +136,7 @@ struct TrashSheetView: View {
             .task(id: items.map(\.id)) {
                 estimatedBytes = await library.totalSize(for: items)
             }
-            .fullScreenCover(item: $viewer) { Viewer(item: $0) }
+            .fullScreenModal(item: $viewer) { Viewer(item: $0) }
             .alert(
                 library.demo ? "删除 \(confirmation.count) 个演示项目？" : "从系统照片删除 \(confirmation.count) 个项目？",
                 isPresented: $alert
@@ -147,6 +155,9 @@ struct TrashSheetView: View {
                     "这会从图库和所有相簿中删除所选项目，可在系统「最近删除」中找回。")
             }
         }
+        #if os(macOS)
+        .frame(minWidth: 580, minHeight: 480)
+        #endif
     }
 
     private func toggle(_ id: String) {

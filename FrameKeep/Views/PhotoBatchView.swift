@@ -73,6 +73,46 @@ struct PhotoBatchView: View {
         }
         .background(Color.black.ignoresSafeArea())
         .environment(\.colorScheme, .dark)
+        // Keyboard shortcuts for iPadOS Magic Keyboard & macOS
+        .background {
+            Group {
+                Button("") { stepPhoto(by: -1, totalSlides: totalSlides) }
+                    .keyboardShortcut(.leftArrow, modifiers: [])
+                Button("") { stepPhoto(by: 1, totalSlides: totalSlides) }
+                    .keyboardShortcut(.rightArrow, modifiers: [])
+                Button("") {
+                    if activePhoto != nil, !inFlight, !library.busy {
+                        deleteTrigger = UUID()
+                    }
+                }
+                .keyboardShortcut(.upArrow, modifiers: [])
+                Button("") {
+                    if activePhoto != nil, !inFlight, !library.busy {
+                        deleteTrigger = UUID()
+                    }
+                }
+                .keyboardShortcut(.delete, modifiers: [])
+                Button("") {
+                    if let activePhoto, activePhoto.isLive {
+                        livePlayTrigger = UUID()
+                    }
+                }
+                .keyboardShortcut(.space, modifiers: [])
+                Button("") {
+                    if let activePhoto { toggleFavorite(activePhoto) }
+                }
+                .keyboardShortcut("l", modifiers: [])
+                Button("") {
+                    if library.canUndo { undoLast() }
+                }
+                .keyboardShortcut("z", modifiers: .command)
+                Button("") { onClose() }
+                    .keyboardShortcut(.escape, modifiers: [])
+            }
+            .opacity(0)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
         .overlay(alignment: .top) {
             if showUndoToast && library.canUndo {
                 undoToast
@@ -85,6 +125,7 @@ struct PhotoBatchView: View {
         .onChange(of: activePackID) {
             currentIndex = 0
             isZoomed = false
+            isPlayingLive = false
             scrollTrigger = UUID()
         }
         .onChange(of: batch.count) { _, newCount in
@@ -92,9 +133,9 @@ struct PhotoBatchView: View {
                 currentIndex = newCount
             }
         }
-        .fullScreenCover(item: $fullViewerItem) { Viewer(item: $0) }
+        .fullScreenModal(item: $fullViewerItem) { Viewer(item: $0) }
         .sheet(item: $dayAnchor) { DaySheetView(anchor: $0) }
-        .sheet(item: $sharePayload) { ActivityShareSheet(items: $0.items) }
+        .sharePresenter(payload: $sharePayload)
         .sheet(isPresented: $showTrashSheet) { TrashSheetView().modifier(FailureAlert()) }
         .alert(
             library.demo ? "删除这 \(batchDeleted.count) 张演示照片？" : "从系统照片删除这 \(batchDeleted.count) 张？",
@@ -107,6 +148,16 @@ struct PhotoBatchView: View {
             }
         } message: {
             Text(library.demo ? "仅移除演示照片，不会修改你的系统图库。" : "将从系统照片和所有相簿中删除，可在系统「最近删除」中找回。")
+        }
+    }
+
+    private func stepPhoto(by delta: Int, totalSlides: Int) {
+        guard !isZoomed, totalSlides > 0 else { return }
+        let next = min(max(0, currentIndex + delta), totalSlides - 1)
+        if next != currentIndex {
+            selectionTrigger += 1
+            currentIndex = next
+            scrollTrigger = UUID()
         }
     }
 
@@ -335,7 +386,6 @@ struct PhotoBatchView: View {
 
     private func footer(batch: [Media], safeIndex: Int, activePhoto: Media?) -> some View {
         VStack(spacing: 12) {
-            // Adaptive minimal progress indicator (dots for <= 15, sleek hairline bar for > 15)
             Group {
                 if batch.count <= 15 {
                     HStack(spacing: 5) {
@@ -395,6 +445,7 @@ struct PhotoBatchView: View {
                         .accessibilityIdentifier("photo.counter")
                 }
                 .padding(.horizontal, 24)
+                .frame(maxWidth: 720)
 
                 HStack(spacing: 28) {
                     let fav = library.favorites.contains(item.id)
@@ -444,10 +495,17 @@ struct PhotoBatchView: View {
                 }
                 .padding(.top, 2)
 
+                #if os(macOS)
+                Text(item.isLive ? "长按或按空格播放实况 · 双击/⌘+缩放 · ← → 浏览 · ↑/Delete 删除" : "← → 浏览 · 双击/触控板缩放 · ↑ 或 Delete 删除")
+                    .font(.caption2)
+                    .foregroundStyle(.white.opacity(0.35))
+                    .padding(.bottom, 10)
+                #else
                 Text(item.isLive ? "长按播放实况 · 双指或双击缩放 · 上滑删除" : "左右滑动浏览 · 双指或双击缩放 · 上滑删除")
                     .font(.caption2)
                     .foregroundStyle(.white.opacity(0.35))
                     .padding(.bottom, 8)
+                #endif
             } else {
                 Text("向右滑回上一张，或点击开始下一组")
                     .font(.caption)

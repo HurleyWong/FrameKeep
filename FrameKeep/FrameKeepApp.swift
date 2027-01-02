@@ -10,7 +10,29 @@ struct FrameKeepApp: App {
             RootView()
                 .environment(library)
                 .tint(.accentColor)
+                #if os(macOS)
+                .frame(minWidth: 780, minHeight: 580)
+                #endif
         }
+        #if os(macOS)
+        .defaultSize(width: 1080, height: 740)
+        .windowStyle(.hiddenTitleBar)
+        .commands {
+            CommandMenu("视图") {
+                Button("照片") { library.tab = .photos }
+                    .keyboardShortcut("1", modifiers: .command)
+                Button("视频") { library.tab = .videos }
+                    .keyboardShortcut("2", modifiers: .command)
+                Button("统计") { library.tab = .stats }
+                    .keyboardShortcut("3", modifiers: .command)
+                Divider()
+                Button("换三组相册") {
+                    library.generatePhotoPacks(allowRevisit: library.unreviewedPhotoCount == 0)
+                }
+                .keyboardShortcut("r", modifiers: .command)
+            }
+        }
+        #endif
     }
 }
 
@@ -24,6 +46,10 @@ struct RootView: View {
             if library.mode == .welcome {
                 WelcomeView()
             } else {
+                #if os(macOS)
+                MacMainShell()
+                    .id(library.demo)
+                #else
                 TabView(selection: $library.tab) {
                     Tab("照片", systemImage: "photo.on.rectangle.angled", value: Library.Tab.photos) {
                         PhotoHomeView()
@@ -37,6 +63,7 @@ struct RootView: View {
                     .badge(library.bin.count)
                 }
                 .id(library.demo)
+                #endif
             }
         }
         .task {
@@ -54,6 +81,86 @@ struct RootView: View {
         .modifier(FailureAlert())
     }
 }
+
+#if os(macOS)
+private struct MacMainShell: View {
+    @Environment(Library.self) private var library
+
+    private var isDarkCanvas: Bool {
+        library.tab == .photos || library.tab == .videos
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // Minimal macOS studio tab bar integrated cleanly with hidden title bar
+            HStack(spacing: 6) {
+                Spacer()
+                HStack(spacing: 4) {
+                    macTabButton(.photos, title: "照片", icon: "photo.on.rectangle.angled")
+                    macTabButton(.videos, title: "视频", icon: "play.rectangle")
+                    macTabButton(.stats, title: "统计", icon: "chart.bar", badge: library.bin.count)
+                }
+                .padding(4)
+                .background(
+                    isDarkCanvas ? Color.white.opacity(0.08) : Color.primary.opacity(0.06),
+                    in: Capsule()
+                )
+                Spacer()
+            }
+            .padding(.top, 10)
+            .padding(.bottom, 8)
+            .background(isDarkCanvas ? Color.black : Color.appGroupedBackground)
+
+            ZStack {
+                switch library.tab {
+                case .photos:
+                    PhotoHomeView()
+                case .videos:
+                    VideoFeedView()
+                case .stats:
+                    StatsView()
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .background(isDarkCanvas ? Color.black : Color.appGroupedBackground)
+    }
+
+    private func macTabButton(_ tab: Library.Tab, title: String, icon: String, badge: Int = 0) -> some View {
+        let active = library.tab == tab
+        return Button {
+            withAnimation(.snappy(duration: 0.2)) {
+                library.tab = tab
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: icon)
+                    .font(.subheadline.weight(.medium))
+                Text(title)
+                    .font(.subheadline.weight(.medium))
+                if badge > 0 {
+                    Text("\(badge)")
+                        .font(.caption2.weight(.bold))
+                        .monospacedDigit()
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(.red, in: Capsule())
+                }
+            }
+            .padding(.horizontal, 14)
+            .frame(height: 30)
+            .foregroundStyle(active ? (isDarkCanvas ? Color.black : Color.appBackground) : (isDarkCanvas ? Color.white.opacity(0.76) : Color.primary.opacity(0.75)))
+            .background(
+                active ? (isDarkCanvas ? Color.white : Color.primary) : Color.clear,
+                in: Capsule()
+            )
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("mac.tab.\(tab.rawValue)")
+    }
+}
+#endif
 
 struct FailureAlert: ViewModifier {
     @Environment(Library.self) private var library
@@ -98,8 +205,8 @@ struct WelcomeView: View {
 
                     Spacer(minLength: 36)
                     VStack(alignment: .leading, spacing: 16) {
-                        Label("照片每组 10 张随机翻看，上滑即可删除", systemImage: "photo.on.rectangle.angled")
-                        Label("视频像刷短视频一样上下切换，右侧操作去留", systemImage: "play.rectangle")
+                        Label("照片三组随机翻看，支持直接缩放、实况长按播放与上滑删除", systemImage: "photo.on.rectangle.angled")
+                        Label("视频像刷短视频一样上下切换，右侧喜欢、分享与删除", systemImage: "play.rectangle")
                         Label("所有整理仅在本机进行，删除前再次确认", systemImage: "lock.shield")
                     }
                     .labelStyle(AlignedIconStyle())
@@ -115,28 +222,30 @@ struct WelcomeView: View {
                         .frame(minHeight: 48)
                         .padding(.top, 6)
                 }
-                .frame(maxWidth: 420, minHeight: geo.size.height - 32)
+                .frame(maxWidth: 420, minHeight: max(0, geo.size.height - 32))
                 .padding(.vertical, 16)
                 .frame(maxWidth: .infinity)
                 .padding(.horizontal, 28)
             }
             .scrollBounceBehavior(.basedOnSize)
         }
-        .background(Color(.systemBackground).ignoresSafeArea())
+        .background(Color.appBackground.ignoresSafeArea())
     }
 
     private func forPhoto(_ i: Int, angle: Double, x: CGFloat) -> some View {
         GeometryReader { geo in
             let width = geo.size.width
-            Image(uiImage: UIImage(named: "sample\(i).jpg") ?? UIImage())
-                .resizable().scaledToFill()
-                .frame(width: width * 0.48, height: width * 0.62)
-                .clipShape(.rect(cornerRadius: 20, style: .continuous))
-                .padding(4)
-                .background(Color(.systemBackground), in: .rect(cornerRadius: 24, style: .continuous))
-                .shadow(color: .black.opacity(0.12), radius: 14, y: 8)
-                .rotationEffect(.degrees(angle))
-                .position(x: width * (0.5 + x), y: geo.size.height / 2)
+            if let image = PlatformImage.bundledSample(named: "sample\(i).jpg") {
+                Image(platformImage: image)
+                    .resizable().scaledToFill()
+                    .frame(width: width * 0.48, height: width * 0.62)
+                    .clipShape(.rect(cornerRadius: 20, style: .continuous))
+                    .padding(4)
+                    .background(Color.appBackground, in: .rect(cornerRadius: 24, style: .continuous))
+                    .shadow(color: .black.opacity(0.12), radius: 14, y: 8)
+                    .rotationEffect(.degrees(angle))
+                    .position(x: width * (0.5 + x), y: geo.size.height / 2)
+            }
         }
         .accessibilityHidden(true)
     }
@@ -162,7 +271,7 @@ struct ConnectButton: View {
     var body: some View {
         Button {
             if blocked {
-                if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+                if let url = PlatformSystem.photosSettingsURL { openURL(url) }
             } else {
                 Task { await library.connect() }
             }
