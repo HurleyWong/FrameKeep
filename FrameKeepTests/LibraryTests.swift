@@ -240,4 +240,143 @@ final class LibraryTests: XCTestCase {
         XCTAssertTrue(CGImageDestinationFinalize(dest))
         return data as Data
     }
+
+    func testCRDTMultiDeviceMergePreservesStatsLogsAndPreferences() throws {
+        let log1 = OperationLogEntry(
+            timestamp: Date(timeIntervalSince1970: 100),
+            deviceID: "dev-iphone",
+            deviceName: "Hurley 的 iPhone",
+            kind: .commitDelete,
+            itemCount: 10,
+            freedBytes: 45_000_000,
+            detail: "清理 10 张照片"
+        )
+        let log2 = OperationLogEntry(
+            timestamp: Date(timeIntervalSince1970: 200),
+            deviceID: "dev-mac",
+            deviceName: "MacBook Pro",
+            kind: .commitDelete,
+            itemCount: 4,
+            freedBytes: 180_000_000,
+            detail: "清理 4 个视频"
+        )
+
+        var iphone = Ledger(batchSize: 15, preferencesUpdatedAt: 100)
+        iphone.recordDeviceDelta(
+            deviceID: "dev-iphone",
+            deviceName: "Hurley 的 iPhone",
+            platform: "iPhone",
+            deletedPhotos: 10,
+            freedBytes: 45_000_000,
+            completedGroups: 2,
+            at: Date(timeIntervalSince1970: 100)
+        )
+        iphone.recordItemState("cloud:A", state: .kept, at: 100)
+        iphone.recordItemState("cloud:B", state: .pending, at: 100)
+        iphone.appendLog(log1)
+
+        var mac = Ledger(batchSize: 20, hasConfirmedDeletionOnce: true, preferencesUpdatedAt: 200)
+        mac.recordDeviceDelta(
+            deviceID: "dev-mac",
+            deviceName: "MacBook Pro",
+            platform: "Mac",
+            deletedVideos: 4,
+            freedBytes: 180_000_000,
+            completedGroups: 1,
+            at: Date(timeIntervalSince1970: 200)
+        )
+        mac.recordItemState("cloud:B", state: .restored, at: 200)
+        mac.recordItemState("cloud:C", state: .kept, at: 150)
+        mac.appendLog(log2)
+
+        // Commutative multi-device merge
+        let mergedA = iphone.merged(with: mac)
+        let mergedB = mac.merged(with: iphone)
+
+        for merged in [mergedA, mergedB] {
+            XCTAssertEqual(merged.deletedPhotoCount, 10)
+            XCTAssertEqual(merged.deletedVideoCount, 4)
+            XCTAssertEqual(merged.totalDeletedCount, 14)
+            XCTAssertEqual(merged.freedBytes, 225_000_000)
+            XCTAssertEqual(merged.completedGroups, 3)
+            XCTAssertEqual(merged.deviceStats.count, 2)
+            XCTAssertEqual(merged.batchSize, 20)
+            XCTAssertTrue(merged.hasConfirmedDeletionOnce)
+            XCTAssertEqual(merged.itemRecords["cloud:A"]?.state, .kept)
+            XCTAssertEqual(merged.itemRecords["cloud:B"]?.state, .restored)
+            XCTAssertEqual(merged.itemRecords["cloud:C"]?.state, .kept)
+            XCTAssertEqual(merged.operationLogs.count, 2)
+            XCTAssertEqual(merged.operationLogs.first?.id, log2.id)
+        }
+
+        // Idempotent re-merge never double-counts stats or duplicates logs
+        let remerged = mergedA.merged(with: mac).merged(with: iphone)
+        XCTAssertEqual(remerged.deletedPhotoCount, 10)
+        XCTAssertEqual(remerged.deletedVideoCount, 4)
+        XCTAssertEqual(remerged.freedBytes, 225_000_000)
+        XCTAssertEqual(remerged.completedGroups, 3)
+        XCTAssertEqual(remerged.operationLogs.count, 2)
+
+        // Reset epoch clears older .kept items while keeping cumulative stats
+        let resetRemote = Ledger(resetEpoch: 300)
+        let afterReset = remerged.merged(with: resetRemote)
+        XCTAssertNil(afterReset.itemRecords["cloud:A"])
+        XCTAssertNil(afterReset.itemRecords["cloud:C"])
+        XCTAssertEqual(afterReset.deletedPhotoCount, 10)
+        XCTAssertEqual(afterReset.freedBytes, 225_000_000)
+    }
+
+    @MainActor func testCloudPayloadCodecAndLibraryImportMerge() async throws {
+        let store = Library()
+        store.showDemo()
+        await store.perform(.trash, on: "demoVideo0")
+        await store.commitDeletion(["demoVideo0"])
+        XCTAssertEqual(store.ledger.deletedVideoCount, 1)
+        let localFreed = store.ledger.freedBytes
+        XCTAssertGreaterThan(localFreed, 0)
+
+        var remote = Ledger(batchSize: 25, hasConfirmedDeletionOnce: true, preferencesUpdatedAt: Date.now.timeIntervalSince1970 + 60)
+        remote.recordDeviceDelta(
+            deviceID: "remote-ipad",
+            deviceName: "Hurley 的 iPad",
+            platform: "iPad",
+            deletedPhotos: 3,
+            freedBytes: 12_000_000,
+            completedGroups: 2
+        )
+        remote.recordItemState("demo:sample2", state: .kept, at: Date.now.timeIntervalSince1970)
+        remote.appendLog(OperationLogEntry(
+            deviceID: "remote-ipad",
+            deviceName: "Hurley 的 iPad",
+            kind: .completeGroup,
+            itemCount: 10,
+            detail: "保留 10 张照片"
+        ))
+
+        // Verify compressed & JSON round-trips
+        let compressed = try CloudPayloadCodec.encodeCompressed(remote)
+        let fromCompressed = try CloudPayloadCodec.decodeCompressedOrJSON(compressed)
+        XCTAssertEqual(fromCompressed.deletedPhotoCount, 3)
+        XCTAssertEqual(fromCompressed.deviceStats["remote-ipad"]?.freedBytes, 12_000_000)
+
+        let jsonData = try CloudPayloadCodec.encodeJSON(remote, pretty: true)
+        let summary = try store.importAndMergeSyncData(jsonData)
+
+        XCTAssertEqual(summary.deviceCount, 2)
+        XCTAssertEqual(store.ledger.deletedPhotoCount, 3)
+        XCTAssertEqual(store.ledger.deletedVideoCount, 1)
+        XCTAssertEqual(store.ledger.totalDeletedCount, 4)
+        XCTAssertEqual(store.ledger.freedBytes, localFreed + 12_000_000)
+        XCTAssertEqual(store.batchSize, 25)
+        XCTAssertTrue(store.ledger.kept.contains("sample2"))
+        XCTAssertGreaterThanOrEqual(store.ledger.operationLogs.count, 2)
+
+        // Compact payload for iCloud KVS fits cleanly under 60 KB
+        var huge = Ledger()
+        for i in 0..<500 {
+            huge.recordItemState("cloud:item-\(i)", state: .kept, at: Double(i))
+        }
+        let kvsData = try CloudPayloadCodec.encodeCompressed(huge.compactForKeyValueStore())
+        XCTAssertLessThan(kvsData.count, 60_000)
+    }
 }

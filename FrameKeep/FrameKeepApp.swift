@@ -76,7 +76,11 @@ struct RootView: View {
             await library.start()
         }
         .onChange(of: phase) { _, new in
-            if new == .active { Task { await library.start() } }
+            if new == .active {
+                Task { await library.start() }
+            } else if new == .background {
+                Task { await library.flushCloudSyncIfNeeded() }
+            }
         }
         .modifier(FailureAlert())
     }

@@ -1,0 +1,9 @@
+// Use with a paid Apple Developer Program account to activate automatic
+// iCloud CloudKit + iCloud Drive + Key-Value Store background sync across iOS, iPadOS, and macOS:
+//
+// xcodebuild -project FrameKeep.xcodeproj -scheme FrameKeep -configuration Release \
+//   -xcconfig FrameKeep-iCloud.xcconfig DEVELOPMENT_TEAM=<YOUR_TEAM_ID> -allowProvisioningUpdates build
+
+CODE_SIGN_ENTITLEMENTS[sdk=iphoneos*] = FrameKeep/FrameKeep-iCloud.entitlements
+CODE_SIGN_ENTITLEMENTS[sdk=iphonesimulator*] = FrameKeep/FrameKeep-iCloud.entitlements
+CODE_SIGN_ENTITLEMENTS[sdk=macosx*] = FrameKeep/FrameKeep-macOS-iCloud.entitlements

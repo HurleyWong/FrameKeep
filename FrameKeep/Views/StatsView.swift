@@ -6,6 +6,7 @@ struct StatsView: View {
     @State private var pendingBytes: Int64 = 0
     @State private var showTrashSheet = false
     @State private var showBatchSizeSheet = false
+    @State private var showSyncSheet = false
     @State private var confirmDeleteAll = false
     @State private var confirmReset = false
 
@@ -16,12 +17,14 @@ struct StatsView: View {
                     heroCard
                     breakdownCard
                     pendingTrashCard
+                    cloudSyncCard
                     preferencesCard
                     libraryCard
 
-                    Text("所有整理仅在本机完成，不上传任何照片与视频。")
+                    Text("照片与视频仅在本机处理，开启 iCloud 后仅同步整理记录与统计数据。")
                         .font(.caption)
                         .foregroundStyle(.tertiary)
+                        .multilineTextAlignment(.center)
                         .padding(.top, 4)
                         .padding(.bottom, 12)
                 }
@@ -41,6 +44,9 @@ struct StatsView: View {
             }
             .sheet(isPresented: $showBatchSizeSheet) {
                 BatchSizeSheet()
+            }
+            .sheet(isPresented: $showSyncSheet) {
+                CloudSyncSheet()
             }
             .alert(
                 library.demo ? "删除全部 \(library.bin.count) 个演示项目？" : "从系统照片删除全部 \(library.bin.count) 个项目？",
@@ -251,6 +257,92 @@ struct StatsView: View {
                     .disabled(library.busy)
                     .accessibilityIdentifier("stats.deleteAll")
                 }
+            }
+        }
+        .padding(20)
+        .background(Color.appCardBackground, in: .rect(cornerRadius: 22, style: .continuous))
+    }
+
+    // MARK: - iCloud Sync Card
+
+    private var cloudSyncCard: some View {
+        let sync = library.cloudSync
+        let deviceCount = max(1, library.ledger.deviceStats.count)
+        let logCount = library.ledger.operationLogs.count
+        let badgeColor: Color = {
+            switch sync.state {
+            case .synced: .green
+            case .syncing: .blue
+            case .accountUnavailable, .failed: .orange
+            default: .secondary
+            }
+        }()
+
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Label("iCloud 云同步", systemImage: sync.state.symbol)
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                Text(sync.state.badgeText)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(badgeColor)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(badgeColor.opacity(0.13), in: Capsule())
+                    .accessibilityIdentifier("stats.icloudBadge")
+            }
+
+            if let last = sync.lastSyncedAt {
+                Text("上次同步 \(last.formatted(.dateTime.locale(.china).month().day().hour().minute())) · \(deviceCount) 台设备 · \(logCount) 条记录")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            } else {
+                Text("同步同一 Apple ID 下的整理进度、操作记录与清理统计（当前 \(deviceCount) 台设备 · \(logCount) 条记录）")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    if sync.capabilities.hasAnyAutomaticTransport {
+                        Task { await library.syncCloud(forcePull: true) }
+                    } else {
+                        showSyncSheet = true
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        if sync.state.isBusy {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "arrow.triangle.2.circlepath")
+                                .font(.caption.weight(.semibold))
+                        }
+                        Text(sync.state.isBusy ? "同步中…" : "立即同步")
+                    }
+                    .font(.subheadline.weight(.medium))
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 42)
+                    .foregroundStyle(.primary)
+                    .background(Color.appTertiaryFill, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(!sync.isEnabled || sync.state.isBusy)
+                .accessibilityIdentifier("stats.syncNow")
+
+                Button {
+                    showSyncSheet = true
+                } label: {
+                    Text("记录与设置")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 42)
+                        .foregroundStyle(Color.appBackground)
+                        .background(Color.primary, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("stats.openSyncDetail")
             }
         }
         .padding(20)

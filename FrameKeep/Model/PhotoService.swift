@@ -42,6 +42,37 @@ enum PhotoService {
         return data
     }
 
+    /// Maps device-local PHAsset identifiers to globally stable iCloud Photos identifiers (`PHCloudIdentifier`)
+    /// so reviewed/pending state matches accurately across iPhone, iPad, and Mac.
+    nonisolated static func resolveCloudKeys(for items: [Media]) -> [String: String] {
+        let localItems = items.filter { $0.asset != nil }
+        guard !localItems.isEmpty else { return [:] }
+
+        var result: [String: String] = [:]
+        result.reserveCapacity(localItems.count)
+        let library = PHPhotoLibrary.shared()
+        let chunkSize = 500
+        var offset = 0
+
+        while offset < localItems.count {
+            if Task.isCancelled { break }
+            let end = min(offset + chunkSize, localItems.count)
+            let chunk = localItems[offset..<end]
+            let ids = chunk.map(\.id)
+            let mappings = library.cloudIdentifierMappings(forLocalIdentifiers: ids)
+
+            for item in chunk {
+                if let mapping = mappings[item.id], case .success(let cloudID) = mapping {
+                    result[item.id] = "cloud:\(cloudID.stringValue)"
+                } else {
+                    result[item.id] = item.contentFingerprint
+                }
+            }
+            offset = end
+        }
+        return result
+    }
+
     static func changeFavorite(_ id: String, to favorite: Bool) async throws {
         guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject,
               asset.canPerform(.properties) else { throw LibraryIssue.locked }

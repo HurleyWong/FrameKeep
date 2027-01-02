@@ -55,6 +55,15 @@ struct Media: Identifiable, Hashable {
         return CGFloat(asset.pixelWidth) / CGFloat(asset.pixelHeight)
     }
 
+    /// Deterministic cross-device fallback fingerprint when PHCloudIdentifier is unavailable.
+    var contentFingerprint: String {
+        guard let asset else { return "demo:\(id)" }
+        let ts = Int((asset.creationDate?.timeIntervalSince1970 ?? 0).rounded())
+        let kind = isVideo ? "v" : "i"
+        let durTenths = Int((asset.duration * 10).rounded())
+        return "fp:\(ts):\(kind):\(asset.pixelWidth)x\(asset.pixelHeight):\(durTenths)"
+    }
+
     var duration: String {
         let total = max(0, Int(durationSeconds.rounded()))
         let hours = total / 3600
@@ -219,8 +228,85 @@ enum PhotoFilter: String, CaseIterable, Identifiable, Codable {
     }
 }
 
-// Persistent review progress and Done-List statistics (backward-compatible with review-v1.json).
-struct Ledger: Codable, Equatable {
+// MARK: - Multi-Device iCloud Sync Models (CRDT Stats + LWW Item State + Operation History)
+
+struct DeviceStats: Codable, Equatable, Identifiable, Sendable {
+    var id: String { deviceID }
+    var deviceID: String
+    var deviceName: String
+    var platform: String
+    var deletedPhotoCount: Int = 0
+    var deletedVideoCount: Int = 0
+    var freedBytes: Int64 = 0
+    var completedGroups: Int = 0
+    var lastSyncedAt: Date = .now
+
+    var totalDeletedCount: Int { deletedPhotoCount + deletedVideoCount }
+
+    var platformSymbol: String {
+        switch platform {
+        case "Mac": "laptopcomputer"
+        case "iPad": "ipad"
+        default: "iphone"
+        }
+    }
+}
+
+enum ItemSyncState: String, Codable, Equatable, Sendable {
+    case kept
+    case pending
+    case restored
+    case deleted
+
+    var tieBreakPriority: Int {
+        switch self {
+        case .deleted: 4
+        case .pending: 3
+        case .kept: 2
+        case .restored: 1
+        }
+    }
+}
+
+struct ItemSyncRecord: Codable, Equatable, Sendable {
+    var state: ItemSyncState
+    var updatedAt: TimeInterval
+}
+
+struct OperationLogEntry: Codable, Equatable, Identifiable, Sendable {
+    enum Kind: String, Codable, Equatable, Sendable {
+        case completeGroup = "完成一组"
+        case stageTrash = "移入待删"
+        case commitDelete = "确认清理"
+        case restore = "恢复项目"
+        case favorite = "喜欢"
+        case resetProgress = "重置进度"
+
+        var symbol: String {
+            switch self {
+            case .completeGroup: "checkmark.circle.fill"
+            case .stageTrash: "trash"
+            case .commitDelete: "trash.fill"
+            case .restore: "arrow.uturn.backward.circle.fill"
+            case .favorite: "heart.fill"
+            case .resetProgress: "arrow.counterclockwise.circle.fill"
+            }
+        }
+    }
+
+    var id: UUID = UUID()
+    var timestamp: Date = .now
+    var deviceID: String
+    var deviceName: String
+    var kind: Kind
+    var itemCount: Int
+    var freedBytes: Int64 = 0
+    var detail: String = ""
+}
+
+// Persistent review progress, Done-List statistics, and conflict-free iCloud sync ledger
+// (100% backward-compatible with review-v1.json).
+struct Ledger: Codable, Equatable, Sendable {
     var kept: Set<String> = []
     var pending: Set<String> = []
     var deletedPhotoCount: Int = 0
@@ -232,8 +318,30 @@ struct Ledger: Codable, Equatable {
     var batchSize: Int = 10
     var hasConfirmedDeletionOnce: Bool = false
 
+    // v2 iCloud sync metadata & CRDT structures
+    var schemaVersion: Int = 2
+    var updatedAt: TimeInterval = 0
+    var preferencesUpdatedAt: TimeInterval = 0
+    var resetEpoch: TimeInterval = 0
+    var legacyDeletedPhotoCount: Int = 0
+    var legacyDeletedVideoCount: Int = 0
+    var legacyFreedBytes: Int64 = 0
+    var legacyCompletedGroups: Int = 0
+    var deviceStats: [String: DeviceStats] = [:]
+    var itemRecords: [String: ItemSyncRecord] = [:]
+    var operationLogs: [OperationLogEntry] = []
+
     var reviewed: Set<String> { kept.union(pending) }
     var totalDeletedCount: Int { deletedPhotoCount + deletedVideoCount }
+
+    var sortedDeviceStats: [DeviceStats] {
+        deviceStats.values.sorted { lhs, rhs in
+            if lhs.lastSyncedAt != rhs.lastSyncedAt {
+                return lhs.lastSyncedAt > rhs.lastSyncedAt
+            }
+            return lhs.deviceName < rhs.deviceName
+        }
+    }
 
     struct Mark: Equatable {
         var kept: Bool
@@ -257,6 +365,193 @@ struct Ledger: Codable, Equatable {
         pending.intersection(selected).intersection(accessible)
     }
 
+    mutating func recordDeviceDelta(
+        deviceID: String,
+        deviceName: String,
+        platform: String,
+        deletedPhotos: Int = 0,
+        deletedVideos: Int = 0,
+        freedBytes deltaBytes: Int64 = 0,
+        completedGroups deltaGroups: Int = 0,
+        at now: Date = .now
+    ) {
+        var stats = deviceStats[deviceID] ?? DeviceStats(
+            deviceID: deviceID,
+            deviceName: deviceName,
+            platform: platform,
+            lastSyncedAt: now
+        )
+        stats.deviceName = deviceName
+        stats.platform = platform
+        stats.deletedPhotoCount += max(0, deletedPhotos)
+        stats.deletedVideoCount += max(0, deletedVideos)
+        stats.freedBytes += max(0, deltaBytes)
+        stats.completedGroups += max(0, deltaGroups)
+        stats.lastSyncedAt = max(stats.lastSyncedAt, now)
+        deviceStats[deviceID] = stats
+        updatedAt = max(updatedAt, now.timeIntervalSince1970)
+        recalculateAggregates()
+    }
+
+    mutating func touchDevice(deviceID: String, deviceName: String, platform: String, at now: Date = .now) {
+        var stats = deviceStats[deviceID] ?? DeviceStats(
+            deviceID: deviceID,
+            deviceName: deviceName,
+            platform: platform,
+            lastSyncedAt: now
+        )
+        stats.deviceName = deviceName
+        stats.platform = platform
+        stats.lastSyncedAt = max(stats.lastSyncedAt, now)
+        deviceStats[deviceID] = stats
+    }
+
+    mutating func recordItemState(_ syncKey: String, state: ItemSyncState, at timestamp: TimeInterval = Date.now.timeIntervalSince1970) {
+        guard !syncKey.isEmpty else { return }
+        if let existing = itemRecords[syncKey], existing.updatedAt > timestamp {
+            return
+        }
+        itemRecords[syncKey] = ItemSyncRecord(state: state, updatedAt: timestamp)
+        updatedAt = max(updatedAt, timestamp)
+        pruneItemRecordsIfNeeded()
+    }
+
+    mutating func appendLog(_ entry: OperationLogEntry, limit: Int = 120) {
+        operationLogs.removeAll { $0.id == entry.id }
+        operationLogs.insert(entry, at: 0)
+        operationLogs.sort { $0.timestamp > $1.timestamp }
+        if operationLogs.count > limit {
+            operationLogs = Array(operationLogs.prefix(limit))
+        }
+        updatedAt = max(updatedAt, entry.timestamp.timeIntervalSince1970)
+    }
+
+    mutating func recalculateAggregates() {
+        let sumPhotos = deviceStats.values.reduce(0) { $0 + $1.deletedPhotoCount }
+        let sumVideos = deviceStats.values.reduce(0) { $0 + $1.deletedVideoCount }
+        let sumBytes = deviceStats.values.reduce(Int64(0)) { $0 + $1.freedBytes }
+        let sumGroups = deviceStats.values.reduce(0) { $0 + $1.completedGroups }
+
+        deletedPhotoCount = max(legacyDeletedPhotoCount + sumPhotos, deletedPhotoCount)
+        deletedVideoCount = max(legacyDeletedVideoCount + sumVideos, deletedVideoCount)
+        freedBytes = max(legacyFreedBytes + sumBytes, freedBytes)
+        completedGroups = max(legacyCompletedGroups + sumGroups, completedGroups)
+    }
+
+    private mutating func pruneItemRecordsIfNeeded(maxCount: Int = 30_000) {
+        guard itemRecords.count > maxCount else { return }
+        let ordered = itemRecords.sorted { $0.value.updatedAt > $1.value.updatedAt }
+        itemRecords = Dictionary(uniqueKeysWithValues: ordered.prefix(maxCount).map { ($0.key, $0.value) })
+    }
+
+    /// Commutative, associative, idempotent CRDT merge between local and remote ledgers.
+    func merged(with remote: Ledger) -> Ledger {
+        var result = self
+        result.schemaVersion = max(schemaVersion, remote.schemaVersion)
+        result.updatedAt = max(updatedAt, remote.updatedAt)
+        result.resetEpoch = max(resetEpoch, remote.resetEpoch)
+        result.hasConfirmedDeletionOnce = hasConfirmedDeletionOnce || remote.hasConfirmedDeletionOnce
+
+        // Preferences: latest timestamp wins
+        if remote.preferencesUpdatedAt > preferencesUpdatedAt {
+            result.photoSort = remote.photoSort
+            result.videoSort = remote.videoSort
+            result.batchSize = max(1, min(100, remote.batchSize))
+            result.preferencesUpdatedAt = remote.preferencesUpdatedAt
+        }
+
+        // Legacy baseline counters: take monotonic max
+        result.legacyDeletedPhotoCount = max(legacyDeletedPhotoCount, remote.legacyDeletedPhotoCount)
+        result.legacyDeletedVideoCount = max(legacyDeletedVideoCount, remote.legacyDeletedVideoCount)
+        result.legacyFreedBytes = max(legacyFreedBytes, remote.legacyFreedBytes)
+        result.legacyCompletedGroups = max(legacyCompletedGroups, remote.legacyCompletedGroups)
+
+        // Per-device G-Counter CRDT merge (never loses or double-counts offline multi-device work)
+        var mergedDevices = deviceStats
+        for (devID, remoteStats) in remote.deviceStats {
+            if let localStats = mergedDevices[devID] {
+                let newerMeta = remoteStats.lastSyncedAt >= localStats.lastSyncedAt ? remoteStats : localStats
+                mergedDevices[devID] = DeviceStats(
+                    deviceID: devID,
+                    deviceName: newerMeta.deviceName,
+                    platform: newerMeta.platform,
+                    deletedPhotoCount: max(localStats.deletedPhotoCount, remoteStats.deletedPhotoCount),
+                    deletedVideoCount: max(localStats.deletedVideoCount, remoteStats.deletedVideoCount),
+                    freedBytes: max(localStats.freedBytes, remoteStats.freedBytes),
+                    completedGroups: max(localStats.completedGroups, remoteStats.completedGroups),
+                    lastSyncedAt: max(localStats.lastSyncedAt, remoteStats.lastSyncedAt)
+                )
+            } else {
+                mergedDevices[devID] = remoteStats
+            }
+        }
+        result.deviceStats = mergedDevices
+
+        // Recompute global aggregates monotonically
+        let sumPhotos = mergedDevices.values.reduce(0) { $0 + $1.deletedPhotoCount }
+        let sumVideos = mergedDevices.values.reduce(0) { $0 + $1.deletedVideoCount }
+        let sumBytes = mergedDevices.values.reduce(Int64(0)) { $0 + $1.freedBytes }
+        let sumGroups = mergedDevices.values.reduce(0) { $0 + $1.completedGroups }
+
+        result.deletedPhotoCount = max(result.legacyDeletedPhotoCount + sumPhotos, max(deletedPhotoCount, remote.deletedPhotoCount))
+        result.deletedVideoCount = max(result.legacyDeletedVideoCount + sumVideos, max(deletedVideoCount, remote.deletedVideoCount))
+        result.freedBytes = max(result.legacyFreedBytes + sumBytes, max(freedBytes, remote.freedBytes))
+        result.completedGroups = max(result.legacyCompletedGroups + sumGroups, max(completedGroups, remote.completedGroups))
+
+        // Per-item LWW state merge keyed by cross-device sync keys
+        var mergedItems = itemRecords
+        for (key, remoteRec) in remote.itemRecords {
+            if let localRec = mergedItems[key] {
+                if remoteRec.updatedAt > localRec.updatedAt {
+                    mergedItems[key] = remoteRec
+                } else if remoteRec.updatedAt == localRec.updatedAt,
+                          remoteRec.state.tieBreakPriority > localRec.state.tieBreakPriority {
+                    mergedItems[key] = remoteRec
+                }
+            } else {
+                mergedItems[key] = remoteRec
+            }
+        }
+        // Honor global resetProgress epoch: any .kept record older than resetEpoch becomes cleared
+        if result.resetEpoch > 0 {
+            for (key, rec) in mergedItems where rec.state == .kept && rec.updatedAt < result.resetEpoch {
+                mergedItems.removeValue(forKey: key)
+            }
+        }
+        result.itemRecords = mergedItems
+        result.pruneItemRecordsIfNeeded()
+
+        // Deduplicated, newest-first operation history
+        var seenLogs: [UUID: OperationLogEntry] = [:]
+        for entry in operationLogs { seenLogs[entry.id] = entry }
+        for entry in remote.operationLogs { seenLogs[entry.id] = entry }
+        result.operationLogs = seenLogs.values.sorted { $0.timestamp > $1.timestamp }
+        if result.operationLogs.count > 120 {
+            result.operationLogs = Array(result.operationLogs.prefix(120))
+        }
+
+        // Preserve local kept/pending (caller materializes itemRecords onto current device local IDs)
+        if remote.resetEpoch > resetEpoch {
+            result.kept.removeAll()
+        }
+        return result
+    }
+
+    /// Lightweight representation for NSUbiquitousKeyValueStore (keeps payload safely under 64 KB).
+    func compactForKeyValueStore(maxItemRecords: Int = 280, maxLogs: Int = 40) -> Ledger {
+        var copy = self
+        copy.kept = []
+        copy.pending = []
+        if copy.itemRecords.count > maxItemRecords {
+            let newest = copy.itemRecords.sorted { $0.value.updatedAt > $1.value.updatedAt }.prefix(maxItemRecords)
+            copy.itemRecords = Dictionary(uniqueKeysWithValues: newest.map { ($0.key, $0.value) })
+        }
+        if copy.operationLogs.count > maxLogs {
+            copy.operationLogs = Array(copy.operationLogs.prefix(maxLogs))
+        }
+        return copy
+    }
+
     init(
         kept: Set<String> = [],
         pending: Set<String> = [],
@@ -267,7 +562,18 @@ struct Ledger: Codable, Equatable {
         photoSort: PhotoSortOrder = .random,
         videoSort: VideoSortOrder = .random,
         batchSize: Int = 10,
-        hasConfirmedDeletionOnce: Bool = false
+        hasConfirmedDeletionOnce: Bool = false,
+        schemaVersion: Int = 2,
+        updatedAt: TimeInterval = 0,
+        preferencesUpdatedAt: TimeInterval = 0,
+        resetEpoch: TimeInterval = 0,
+        legacyDeletedPhotoCount: Int? = nil,
+        legacyDeletedVideoCount: Int? = nil,
+        legacyFreedBytes: Int64? = nil,
+        legacyCompletedGroups: Int? = nil,
+        deviceStats: [String: DeviceStats] = [:],
+        itemRecords: [String: ItemSyncRecord] = [:],
+        operationLogs: [OperationLogEntry] = []
     ) {
         self.kept = kept
         self.pending = pending
@@ -277,12 +583,27 @@ struct Ledger: Codable, Equatable {
         self.completedGroups = completedGroups
         self.photoSort = photoSort
         self.videoSort = videoSort
-        self.batchSize = batchSize
+        self.batchSize = max(1, min(100, batchSize))
         self.hasConfirmedDeletionOnce = hasConfirmedDeletionOnce
+        self.schemaVersion = schemaVersion
+        self.updatedAt = updatedAt
+        self.preferencesUpdatedAt = preferencesUpdatedAt
+        self.resetEpoch = resetEpoch
+        self.legacyDeletedPhotoCount = legacyDeletedPhotoCount ?? (deviceStats.isEmpty ? deletedPhotoCount : 0)
+        self.legacyDeletedVideoCount = legacyDeletedVideoCount ?? (deviceStats.isEmpty ? deletedVideoCount : 0)
+        self.legacyFreedBytes = legacyFreedBytes ?? (deviceStats.isEmpty ? freedBytes : 0)
+        self.legacyCompletedGroups = legacyCompletedGroups ?? (deviceStats.isEmpty ? completedGroups : 0)
+        self.deviceStats = deviceStats
+        self.itemRecords = itemRecords
+        self.operationLogs = operationLogs
     }
 
     enum CodingKeys: String, CodingKey {
-        case kept, pending, deletedPhotoCount, deletedVideoCount, freedBytes, completedGroups, photoSort, videoSort, batchSize, hasConfirmedDeletionOnce
+        case kept, pending, deletedPhotoCount, deletedVideoCount, freedBytes, completedGroups
+        case photoSort, videoSort, batchSize, hasConfirmedDeletionOnce
+        case schemaVersion, updatedAt, preferencesUpdatedAt, resetEpoch
+        case legacyDeletedPhotoCount, legacyDeletedVideoCount, legacyFreedBytes, legacyCompletedGroups
+        case deviceStats, itemRecords, operationLogs
     }
 
     init(from decoder: Decoder) throws {
@@ -298,6 +619,18 @@ struct Ledger: Codable, Equatable {
         let rawBatch = try c.decodeIfPresent(Int.self, forKey: .batchSize) ?? 10
         batchSize = max(1, min(100, rawBatch))
         hasConfirmedDeletionOnce = try c.decodeIfPresent(Bool.self, forKey: .hasConfirmedDeletionOnce) ?? false
+
+        schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
+        updatedAt = try c.decodeIfPresent(TimeInterval.self, forKey: .updatedAt) ?? 0
+        preferencesUpdatedAt = try c.decodeIfPresent(TimeInterval.self, forKey: .preferencesUpdatedAt) ?? 0
+        resetEpoch = try c.decodeIfPresent(TimeInterval.self, forKey: .resetEpoch) ?? 0
+        deviceStats = try c.decodeIfPresent([String: DeviceStats].self, forKey: .deviceStats) ?? [:]
+        legacyDeletedPhotoCount = try c.decodeIfPresent(Int.self, forKey: .legacyDeletedPhotoCount) ?? (deviceStats.isEmpty ? deletedPhotoCount : 0)
+        legacyDeletedVideoCount = try c.decodeIfPresent(Int.self, forKey: .legacyDeletedVideoCount) ?? (deviceStats.isEmpty ? deletedVideoCount : 0)
+        legacyFreedBytes = try c.decodeIfPresent(Int64.self, forKey: .legacyFreedBytes) ?? (deviceStats.isEmpty ? freedBytes : 0)
+        legacyCompletedGroups = try c.decodeIfPresent(Int.self, forKey: .legacyCompletedGroups) ?? (deviceStats.isEmpty ? completedGroups : 0)
+        itemRecords = try c.decodeIfPresent([String: ItemSyncRecord].self, forKey: .itemRecords) ?? [:]
+        operationLogs = try c.decodeIfPresent([OperationLogEntry].self, forKey: .operationLogs) ?? []
     }
 }
 

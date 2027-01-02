@@ -199,5 +199,16 @@ final class FrameKeepUITests: XCTestCase {
         app.buttons["stats.deleteAll"].tap()
         XCTAssertFalse(app.alerts.buttons["确认删除"].waitForExistence(timeout: 1.5))
         XCTAssertTrue(app.staticTexts["目前没有待删除的照片或视频。"].waitForExistence(timeout: 4))
+
+        // Verify iCloud sync card and operation history sheet
+        let syncDetailBtn = app.buttons["stats.openSyncDetail"]
+        XCTAssertTrue(syncDetailBtn.waitForExistence(timeout: 4))
+        syncDetailBtn.tap()
+        XCTAssertTrue(app.switches["sync.toggle"].waitForExistence(timeout: 4))
+        XCTAssertTrue(app.buttons["sync.exportFile"].exists)
+        XCTAssertTrue(app.buttons["sync.importFile"].exists)
+        XCTAssertTrue(app.staticTexts["确认清理"].waitForExistence(timeout: 4))
+        capture("CloudSyncSheet")
+        app.buttons["sync.close"].tap()
     }
 }

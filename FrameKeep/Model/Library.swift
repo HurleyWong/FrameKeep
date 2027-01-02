@@ -20,6 +20,15 @@ final class Library {
         let packIndex: Int?
     }
 
+    struct MergeImportSummary: Equatable {
+        let deviceCount: Int
+        let totalDeletedCount: Int
+        let freedBytes: Int64
+        let operationLogCount: Int
+    }
+
+    let cloudSync: CloudSyncManager
+
     private(set) var mode = Mode.welcome
     private(set) var status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
     private(set) var items: [Media] = []
@@ -72,6 +81,9 @@ final class Library {
         set {
             guard ledger.photoSort != newValue else { return }
             ledger.photoSort = newValue
+            let now = Date.now.timeIntervalSince1970
+            ledger.preferencesUpdatedAt = now
+            ledger.updatedAt = max(ledger.updatedAt, now)
             persist()
             generatePhotoPacks()
         }
@@ -82,6 +94,9 @@ final class Library {
         set {
             guard ledger.videoSort != newValue else { return }
             ledger.videoSort = newValue
+            let now = Date.now.timeIntervalSince1970
+            ledger.preferencesUpdatedAt = now
+            ledger.updatedAt = max(ledger.updatedAt, now)
             persist()
             rebuildVideoFeed()
         }
@@ -93,6 +108,9 @@ final class Library {
             let clamped = max(1, min(100, newValue))
             guard ledger.batchSize != clamped else { return }
             ledger.batchSize = clamped
+            let now = Date.now.timeIntervalSince1970
+            ledger.preferencesUpdatedAt = now
+            ledger.updatedAt = max(ledger.updatedAt, now)
             persist()
             generatePhotoPacks()
         }
@@ -114,14 +132,25 @@ final class Library {
     }
 
     private var changes: [Change] = []
+    @ObservationIgnored private var localToSyncKey: [String: String] = [:]
+    @ObservationIgnored private var syncKeyToLocalIDs: [String: [String]] = [:]
+    @ObservationIgnored private var fingerprintToLocalIDs: [String: [String]] = [:]
+    @ObservationIgnored private var cloudKeyTask: Task<Void, Never>?
     @ObservationIgnored private var observer: PhotoObserver?
     @ObservationIgnored private var fetch: Task<Snapshot, Never>?
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var needsReload = false
     @ObservationIgnored private let file: URL
 
-    init(file: URL = URL.applicationSupportDirectory.appending(path: "review-v1.json")) {
+    init(
+        file: URL = URL.applicationSupportDirectory.appending(path: "review-v1.json"),
+        cloudSync: CloudSyncManager? = nil
+    ) {
         self.file = file
+        self.cloudSync = cloudSync ?? CloudSyncManager()
+        self.cloudSync.onRemoteLedgerReceived = { [weak self] remote in
+            self?.mergeRemoteLedger(remote)
+        }
     }
 
     func start() async {
@@ -135,16 +164,23 @@ final class Library {
             reset()
             mode = .system
             if FileManager.default.fileExists(atPath: file.path) {
-                do { ledger = try JSONDecoder().decode(Ledger.self, from: Data(contentsOf: file)) }
+                do { ledger = try CloudPayloadCodec.decodeJSON(Data(contentsOf: file)) }
                 catch { self.error = "无法读取上次的整理进度。" }
             }
+            ledger.touchDevice(
+                deviceID: cloudSync.device.id,
+                deviceName: cloudSync.device.name,
+                platform: cloudSync.device.platform
+            )
             let listener = PhotoObserver { [weak self] in
                 Task { @MainActor in await self?.reload() }
             }
             observer = listener
             PHPhotoLibrary.shared().register(listener)
+            cloudSync.startObserversIfCapable()
         }
         await reload()
+        await syncCloud(forcePull: true)
     }
 
     func connect() async {
@@ -161,12 +197,19 @@ final class Library {
         guard !busy else { return }
         reset()
         mode = .demo
+        ledger.touchDevice(
+            deviceID: cloudSync.device.id,
+            deviceName: cloudSync.device.name,
+            platform: cloudSync.device.platform
+        )
         apply(.samples(), initial: true)
     }
 
     private func reset() {
         generation += 1
         fetch?.cancel()
+        cloudKeyTask?.cancel()
+        cloudKeyTask = nil
         observer = nil
         loading = false
         needsReload = false
@@ -175,6 +218,9 @@ final class Library {
         photoPacks = []
         videoFeedIDs = []
         cachedSizes = [:]
+        localToSyncKey = [:]
+        syncKeyToLocalIDs = [:]
+        fingerprintToLocalIDs = [:]
         changes.removeAll()
         ledger = Ledger()
         apply(Snapshot(), initial: true)
@@ -188,6 +234,9 @@ final class Library {
             cachedSizes[item.id] = item.demoSize
         }
         changes.removeAll { index[$0.id] == nil }
+
+        rebuildFingerprintMaps(for: items)
+        materializeRemoteItemRecords()
 
         // Keep existing packs stable across incremental PhotoKit reloads (e.g. favoriting)
         for i in photoPacks.indices {
@@ -209,6 +258,85 @@ final class Library {
             let newlyAdded = allVideos.filter { validVideos.contains($0.id) && !existing.contains($0.id) }.map(\.id)
             videoFeedIDs.append(contentsOf: newlyAdded)
         }
+
+        if mode == .system && !items.isEmpty {
+            resolveCloudIdentifiersAsync(for: items)
+        }
+    }
+
+    private func rebuildFingerprintMaps(for mediaList: [Media]) {
+        fingerprintToLocalIDs.removeAll(keepingCapacity: true)
+        syncKeyToLocalIDs.removeAll(keepingCapacity: true)
+
+        for item in mediaList {
+            let fp = item.contentFingerprint
+            fingerprintToLocalIDs[fp, default: []].append(item.id)
+            let existingKey = localToSyncKey[item.id] ?? fp
+            localToSyncKey[item.id] = existingKey
+            syncKeyToLocalIDs[existingKey, default: []].append(item.id)
+        }
+    }
+
+    private func resolveCloudIdentifiersAsync(for mediaList: [Media]) {
+        cloudKeyTask?.cancel()
+        let snapshotItems = mediaList
+        cloudKeyTask = Task.detached(priority: .utility) {
+            let resolved = PhotoService.resolveCloudKeys(for: snapshotItems)
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                for (localID, cloudKey) in resolved {
+                    self.localToSyncKey[localID] = cloudKey
+                }
+                self.syncKeyToLocalIDs.removeAll(keepingCapacity: true)
+                for (localID, syncKey) in self.localToSyncKey where self.index[localID] != nil {
+                    self.syncKeyToLocalIDs[syncKey, default: []].append(localID)
+                }
+                if self.materializeRemoteItemRecords() {
+                    self.persist(pushToCloud: false)
+                }
+            }
+        }
+    }
+
+    private func syncKey(for localID: String) -> String {
+        if let mapped = localToSyncKey[localID] { return mapped }
+        if let item = index[localID] { return item.contentFingerprint }
+        return localID
+    }
+
+    @discardableResult
+    private func materializeRemoteItemRecords() -> Bool {
+        guard !ledger.itemRecords.isEmpty, !index.isEmpty else { return false }
+        var changed = false
+
+        for (key, record) in ledger.itemRecords {
+            let matchedLocalIDs: [String] = {
+                if let direct = syncKeyToLocalIDs[key], !direct.isEmpty { return direct }
+                if let fpMatch = fingerprintToLocalIDs[key], !fpMatch.isEmpty { return fpMatch }
+                if index[key] != nil { return [key] }
+                return []
+            }()
+            guard !matchedLocalIDs.isEmpty else { continue }
+
+            for localID in matchedLocalIDs {
+                switch record.state {
+                case .kept:
+                    if record.updatedAt >= ledger.resetEpoch {
+                        if ledger.kept.insert(localID).inserted { changed = true }
+                        if ledger.pending.remove(localID) != nil { changed = true }
+                    }
+                case .pending:
+                    if ledger.pending.insert(localID).inserted { changed = true }
+                case .restored:
+                    if ledger.pending.remove(localID) != nil { changed = true }
+                case .deleted:
+                    if ledger.pending.remove(localID) != nil { changed = true }
+                    if ledger.kept.remove(localID) != nil { changed = true }
+                }
+            }
+        }
+        return changed
     }
 
     func reload() async {
@@ -229,17 +357,103 @@ final class Library {
         apply(snapshot, initial: items.isEmpty)
     }
 
-    private func persist() {
+    private func persist(pushToCloud: Bool = true) {
         guard mode == .system else { return }
         do {
             try FileManager.default.createDirectory(
                 at: file.deletingLastPathComponent(),
                 withIntermediateDirectories: true
             )
-            try JSONEncoder().encode(ledger).write(to: file, options: PlatformSystem.fileWriteOptions)
+            try CloudPayloadCodec.encodeJSON(ledger).write(to: file, options: PlatformSystem.fileWriteOptions)
         } catch {
             self.error = "进度保存失败，请检查可用存储空间。"
         }
+        if pushToCloud {
+            cloudSync.schedulePush(ledger: ledger)
+        }
+    }
+
+    // MARK: - iCloud Sync & Manual iCloud Drive File Merge
+
+    func syncCloud(forcePull: Bool = true) async {
+        guard mode == .system else {
+            if demo { cloudSync.markManualFileSynced() }
+            return
+        }
+        guard let merged = await cloudSync.sync(localLedger: ledger, forcePull: forcePull) else { return }
+        applyMergedLedger(merged, pushBack: false)
+    }
+
+    func flushCloudSyncIfNeeded() async {
+        guard mode == .system, cloudSync.isEnabled, cloudSync.capabilities.hasAnyAutomaticTransport else { return }
+        if let merged = await cloudSync.sync(localLedger: ledger, forcePull: false) {
+            applyMergedLedger(merged, pushBack: false)
+        }
+    }
+
+    func mergeRemoteLedger(_ remote: Ledger) {
+        let merged = ledger.merged(with: remote)
+        applyMergedLedger(merged, pushBack: false)
+    }
+
+    func exportSyncDocument() -> FrameKeepSyncDocument {
+        ledger.touchDevice(
+            deviceID: cloudSync.device.id,
+            deviceName: cloudSync.device.name,
+            platform: cloudSync.device.platform
+        )
+        return FrameKeepSyncDocument(ledger: ledger)
+    }
+
+    @discardableResult
+    func importAndMergeSyncData(_ data: Data) throws -> MergeImportSummary {
+        let remote = try CloudPayloadCodec.decodeCompressedOrJSON(data)
+        let merged = ledger.merged(with: remote)
+        applyMergedLedger(merged, pushBack: true)
+        cloudSync.markManualFileSynced()
+        return MergeImportSummary(
+            deviceCount: ledger.deviceStats.count,
+            totalDeletedCount: ledger.totalDeletedCount,
+            freedBytes: ledger.freedBytes,
+            operationLogCount: ledger.operationLogs.count
+        )
+    }
+
+    private func applyMergedLedger(_ merged: Ledger, pushBack: Bool) {
+        let previousPhotoSort = ledger.photoSort
+        let previousVideoSort = ledger.videoSort
+        let previousBatchSize = ledger.batchSize
+        let previousPending = ledger.pending
+
+        ledger = merged
+        ledger.touchDevice(
+            deviceID: cloudSync.device.id,
+            deviceName: cloudSync.device.name,
+            platform: cloudSync.device.platform
+        )
+        let localItemsChanged = materializeRemoteItemRecords()
+
+        // Remove newly pending items from active packs & video feed
+        if ledger.pending != previousPending || localItemsChanged {
+            for i in photoPacks.indices {
+                photoPacks[i].itemIDs.removeAll { ledger.pending.contains($0) }
+                photoPacks[i].deletedIDs.removeAll { !ledger.pending.contains($0) }
+            }
+            photoPacks.removeAll { $0.itemIDs.isEmpty && $0.deletedIDs.isEmpty }
+            if photoPacks.isEmpty && !items.isEmpty {
+                generatePhotoPacks()
+            }
+            rebuildVideoFeed()
+        } else {
+            if ledger.photoSort != previousPhotoSort || ledger.batchSize != previousBatchSize {
+                generatePhotoPacks()
+            }
+            if ledger.videoSort != previousVideoSort {
+                rebuildVideoFeed()
+            }
+        }
+
+        persist(pushToCloud: pushBack)
     }
 
     func matchingPhotos(_ filter: PhotoFilter) -> [Media] {
@@ -357,8 +571,27 @@ final class Library {
         if let idx = photoPacks.firstIndex(where: { $0.id == packID }) {
             let keptIDs = photoPacks[idx].itemIDs.filter { index[$0] != nil && !ledger.pending.contains($0) }
             if !keptIDs.isEmpty || !photoPacks[idx].deletedIDs.isEmpty {
+                let now = Date.now
+                let ts = now.timeIntervalSince1970
                 ledger.kept.formUnion(keptIDs)
-                ledger.completedGroups += 1
+                for id in keptIDs {
+                    ledger.recordItemState(syncKey(for: id), state: .kept, at: ts)
+                }
+                ledger.recordDeviceDelta(
+                    deviceID: cloudSync.device.id,
+                    deviceName: cloudSync.device.name,
+                    platform: cloudSync.device.platform,
+                    completedGroups: 1,
+                    at: now
+                )
+                ledger.appendLog(OperationLogEntry(
+                    timestamp: now,
+                    deviceID: cloudSync.device.id,
+                    deviceName: cloudSync.device.name,
+                    kind: .completeGroup,
+                    itemCount: keptIDs.count,
+                    detail: "保留 \(keptIDs.count) 张照片"
+                ))
                 persist()
             }
         }
@@ -388,6 +621,7 @@ final class Library {
     func markVideoViewed(_ id: String) {
         guard index[id] != nil, !ledger.pending.contains(id), !ledger.kept.contains(id) else { return }
         ledger.kept.insert(id)
+        ledger.recordItemState(syncKey(for: id), state: .kept)
         persist()
     }
 
@@ -459,11 +693,24 @@ final class Library {
         let change = Change(id: id, previous: ledger[id], action: action, packID: packID, packIndex: existingItemIdx)
 
         do {
+            let now = Date.now
+            let ts = now.timeIntervalSince1970
+            let media = index[id]
             switch action {
             case .keep:
                 ledger.kept.insert(id)
+                ledger.recordItemState(syncKey(for: id), state: .kept, at: ts)
             case .trash:
                 ledger.pending.insert(id)
+                ledger.recordItemState(syncKey(for: id), state: .pending, at: ts)
+                ledger.appendLog(OperationLogEntry(
+                    timestamp: now,
+                    deviceID: cloudSync.device.id,
+                    deviceName: cloudSync.device.name,
+                    kind: .stageTrash,
+                    itemCount: 1,
+                    detail: (media?.isVideo == true) ? "视频移入待删除" : "照片移入待删除"
+                ))
                 for i in photoPacks.indices {
                     if photoPacks[i].itemIDs.contains(id) {
                         photoPacks[i].itemIDs.removeAll { $0 == id }
@@ -476,7 +723,19 @@ final class Library {
             case let .favorite(value):
                 guard favorites.contains(id) != value else { return false }
                 if !demo { try await PhotoService.changeFavorite(id, to: value) }
-                if value { favorites.insert(id) } else { favorites.remove(id) }
+                if value {
+                    favorites.insert(id)
+                    ledger.appendLog(OperationLogEntry(
+                        timestamp: now,
+                        deviceID: cloudSync.device.id,
+                        deviceName: cloudSync.device.name,
+                        kind: .favorite,
+                        itemCount: 1,
+                        detail: (media?.isVideo == true) ? "喜欢了一个视频" : "喜欢了一张照片"
+                    ))
+                } else {
+                    favorites.remove(id)
+                }
             }
             changes.append(change)
             if changes.count > 100 { changes.removeFirst() }
@@ -514,6 +773,14 @@ final class Library {
                 if value { favorites.remove(last.id) } else { favorites.insert(last.id) }
             }
             ledger[last.id] = last.previous
+            let ts = Date.now.timeIntervalSince1970
+            if last.previous.pending {
+                ledger.recordItemState(syncKey(for: last.id), state: .pending, at: ts)
+            } else if last.previous.kept {
+                ledger.recordItemState(syncKey(for: last.id), state: .kept, at: ts)
+            } else {
+                ledger.recordItemState(syncKey(for: last.id), state: .restored, at: ts)
+            }
             changes.removeLast()
             persist()
             return last.id
@@ -525,10 +792,13 @@ final class Library {
     }
 
     func restore(_ ids: Set<String>) {
-        guard !busy else { return }
+        guard !busy, !ids.isEmpty else { return }
+        let now = Date.now
+        let ts = now.timeIntervalSince1970
         ledger.pending.subtract(ids)
         changes.removeAll { ids.contains($0.id) }
         for id in ids {
+            ledger.recordItemState(syncKey(for: id), state: .restored, at: ts)
             for i in photoPacks.indices where photoPacks[i].deletedIDs.contains(id) {
                 photoPacks[i].deletedIDs.removeAll { $0 == id }
                 if index[id] != nil && !photoPacks[i].itemIDs.contains(id) {
@@ -539,12 +809,32 @@ final class Library {
                 videoFeedIDs.insert(id, at: 0)
             }
         }
+        ledger.appendLog(OperationLogEntry(
+            timestamp: now,
+            deviceID: cloudSync.device.id,
+            deviceName: cloudSync.device.name,
+            kind: .restore,
+            itemCount: ids.count,
+            detail: "从待删除恢复 \(ids.count) 项"
+        ))
         persist()
     }
 
     func resetProgress() {
         guard !busy else { return }
+        let now = Date.now
+        let ts = now.timeIntervalSince1970
         ledger.kept.removeAll()
+        ledger.resetEpoch = ts
+        ledger.itemRecords = ledger.itemRecords.filter { $0.value.state != .kept }
+        ledger.appendLog(OperationLogEntry(
+            timestamp: now,
+            deviceID: cloudSync.device.id,
+            deviceName: cloudSync.device.name,
+            kind: .resetProgress,
+            itemCount: 0,
+            detail: "重置全部已浏览记录"
+        ))
         changes.removeAll()
         persist()
         generatePhotoPacks()
@@ -557,6 +847,7 @@ final class Library {
     func markFirstDeletionConfirmed() {
         guard !ledger.hasConfirmedDeletionOnce else { return }
         ledger.hasConfirmedDeletionOnce = true
+        ledger.updatedAt = max(ledger.updatedAt, Date.now.timeIntervalSince1970)
         persist()
     }
 
@@ -570,14 +861,38 @@ final class Library {
         let photoCount = targetMedia.filter { !$0.isVideo }.count
         let videoCount = targetMedia.filter { $0.isVideo }.count
         let bytesToFree = await totalSize(for: targetMedia)
+        let deletedKeys = ids.map { syncKey(for: $0) }
 
         do {
             if !demo { try await PhotoService.delete(ids) }
+            let now = Date.now
+            let ts = now.timeIntervalSince1970
             ledger.hasConfirmedDeletionOnce = true
             ledger.forget(ids)
-            ledger.deletedPhotoCount += photoCount
-            ledger.deletedVideoCount += videoCount
-            ledger.freedBytes += bytesToFree
+            for key in deletedKeys {
+                ledger.recordItemState(key, state: .deleted, at: ts)
+            }
+            ledger.recordDeviceDelta(
+                deviceID: cloudSync.device.id,
+                deviceName: cloudSync.device.name,
+                platform: cloudSync.device.platform,
+                deletedPhotos: photoCount,
+                deletedVideos: videoCount,
+                freedBytes: bytesToFree,
+                at: now
+            )
+            var parts: [String] = []
+            if photoCount > 0 { parts.append("\(photoCount) 张照片") }
+            if videoCount > 0 { parts.append("\(videoCount) 个视频") }
+            ledger.appendLog(OperationLogEntry(
+                timestamp: now,
+                deviceID: cloudSync.device.id,
+                deviceName: cloudSync.device.name,
+                kind: .commitDelete,
+                itemCount: ids.count,
+                freedBytes: bytesToFree,
+                detail: parts.isEmpty ? "清理 \(ids.count) 项" : "清理 \(parts.joined(separator: " · "))"
+            ))
             changes.removeAll { ids.contains($0.id) }
             for i in photoPacks.indices {
                 photoPacks[i].itemIDs.removeAll { ids.contains($0) }
@@ -588,6 +903,7 @@ final class Library {
             for id in ids {
                 index.removeValue(forKey: id)
                 cachedSizes.removeValue(forKey: id)
+                localToSyncKey.removeValue(forKey: id)
             }
             favorites.subtract(ids)
             persist()
