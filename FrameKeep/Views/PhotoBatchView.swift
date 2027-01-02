@@ -9,8 +9,10 @@ struct PhotoBatchView: View {
     @State private var activePackID: UUID
     @State private var currentIndex = 0
     @State private var isZoomed = false
+    @State private var isPlayingLive = false
     @State private var scrollTrigger = UUID()
     @State private var deleteTrigger = UUID()
+    @State private var livePlayTrigger = UUID()
 
     @State private var fullViewerItem: Media?
     @State private var dayAnchor: Media?
@@ -48,8 +50,10 @@ struct PhotoBatchView: View {
                     items: batch,
                     currentIndex: $currentIndex,
                     isZoomed: $isZoomed,
+                    isPlayingLive: $isPlayingLive,
                     scrollTrigger: scrollTrigger,
                     deleteTrigger: deleteTrigger,
+                    livePlayTrigger: livePlayTrigger,
                     onSwipeDelete: { item in
                         commitSwipeDelete(item)
                     },
@@ -129,14 +133,40 @@ struct PhotoBatchView: View {
             .accessibilityIdentifier("photo.back")
             .accessibilityLabel("返回随机相册")
 
-            if let activePhoto, activePhoto.isLive || activePhoto.isAnimated {
+            if let activePhoto, activePhoto.isLive {
+                Button {
+                    livePlayTrigger = UUID()
+                } label: {
+                    let pill = HStack(spacing: 5) {
+                        Image(systemName: isPlayingLive ? "livephoto.play" : "livephoto")
+                            .font(.caption.weight(.semibold))
+                        Text(isPlayingLive ? "实况播放中" : "实况")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .padding(.horizontal, 11)
+                    .frame(height: 32)
+
+                    if isPlayingLive {
+                        pill
+                            .foregroundStyle(Color.black)
+                            .background(Color.white, in: Capsule())
+                    } else {
+                        pill
+                            .foregroundStyle(Color.white)
+                            .floating(Capsule(), onImage: true)
+                    }
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("photo.liveBadge")
+                .accessibilityLabel(isPlayingLive ? "停止播放实况照片" : "播放实况照片")
+            } else if let activePhoto, activePhoto.isAnimated {
                 Button {
                     fullViewerItem = activePhoto
                 } label: {
                     HStack(spacing: 4) {
-                        Image(systemName: activePhoto.isLive ? "livephoto" : "play.circle")
+                        Image(systemName: "play.circle")
                             .font(.caption.weight(.semibold))
-                        Text(activePhoto.isLive ? "实况" : "GIF")
+                        Text("GIF")
                             .font(.caption.weight(.semibold))
                     }
                     .foregroundStyle(.white)
@@ -145,7 +175,7 @@ struct PhotoBatchView: View {
                     .floating(Capsule(), onImage: true)
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(activePhoto.isLive ? "播放实况照片" : "播放动图")
+                .accessibilityLabel("播放动图")
             }
 
             Spacer()
@@ -414,7 +444,7 @@ struct PhotoBatchView: View {
                 }
                 .padding(.top, 2)
 
-                Text("左右滑动浏览 · 双指或双击缩放 · 上滑删除")
+                Text(item.isLive ? "长按播放实况 · 双指或双击缩放 · 上滑删除" : "左右滑动浏览 · 双指或双击缩放 · 上滑删除")
                     .font(.caption2)
                     .foregroundStyle(.white.opacity(0.35))
                     .padding(.bottom, 8)

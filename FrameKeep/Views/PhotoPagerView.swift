@@ -1,58 +1,61 @@
 import SwiftUI
 import UIKit
 import Photos
+import PhotosUI
+import AVFoundation
 
-/// Native 120fps horizontal paging photo browser with direct pinch/double-tap zoom
-/// and smooth upward-swipe deletion (zero SwiftUI layout thrash during gestures).
+/// Native 120fps horizontal paging photo browser with direct pinch/double-tap zoom,
+/// inline long-press Live Photo playback, and smooth upward-swipe deletion.
 struct ZoomablePhotoPager<SummaryContent: View>: UIViewControllerRepresentable {
     let items: [Media]
     @Binding var currentIndex: Int
     @Binding var isZoomed: Bool
+    @Binding var isPlayingLive: Bool
     let scrollTrigger: UUID
     let deleteTrigger: UUID
+    let livePlayTrigger: UUID
     let onSwipeDelete: (Media) -> Void
     let summaryContent: () -> SummaryContent
 
     func makeUIViewController(context: Context) -> PhotoPagerViewController<SummaryContent> {
         let controller = PhotoPagerViewController<SummaryContent>()
-        controller.onIndexChanged = { newIndex in
-            if currentIndex != newIndex {
-                currentIndex = newIndex
-            }
-        }
-        controller.onZoomStateChanged = { zoomed in
-            if isZoomed != zoomed {
-                withAnimation(.easeInOut(duration: 0.18)) {
-                    isZoomed = zoomed
-                }
-            }
-        }
-        controller.onSwipeDelete = onSwipeDelete
+        wireCallbacks(on: controller)
         return controller
     }
 
     func updateUIViewController(_ controller: PhotoPagerViewController<SummaryContent>, context: Context) {
-        controller.onIndexChanged = { newIndex in
-            if currentIndex != newIndex {
-                currentIndex = newIndex
-            }
-        }
-        controller.onZoomStateChanged = { zoomed in
-            if isZoomed != zoomed {
-                withAnimation(.easeInOut(duration: 0.18)) {
-                    isZoomed = zoomed
-                }
-            }
-        }
-        controller.onSwipeDelete = onSwipeDelete
-
+        wireCallbacks(on: controller)
         controller.apply(
             items: items,
             targetIndex: currentIndex,
             scrollTrigger: scrollTrigger,
             deleteTrigger: deleteTrigger,
+            livePlayTrigger: livePlayTrigger,
             summaryRootView: summaryContent()
         )
+    }
+
+    private func wireCallbacks(on controller: PhotoPagerViewController<SummaryContent>) {
+        controller.onIndexChanged = { newIndex in
+            if currentIndex != newIndex {
+                currentIndex = newIndex
+            }
+        }
+        controller.onZoomStateChanged = { zoomed in
+            if isZoomed != zoomed {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    isZoomed = zoomed
+                }
+            }
+        }
+        controller.onLivePlaybackChanged = { playing in
+            if isPlayingLive != playing {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    isPlayingLive = playing
+                }
+            }
+        }
+        controller.onSwipeDelete = onSwipeDelete
     }
 }
 
@@ -70,12 +73,14 @@ final class PhotoPagerViewController<SummaryContent: View>: UIViewController, UI
     private var currentIndex: Int = 0
     private var lastScrollTrigger = UUID()
     private var lastDeleteTrigger = UUID()
+    private var lastLivePlayTrigger = UUID()
     private var lastLaidOutSize: CGSize = .zero
     private var isAdjustingLayout = false
     private var preheatedIDs: [String] = []
 
     var onIndexChanged: ((Int) -> Void)?
     var onZoomStateChanged: ((Bool) -> Void)?
+    var onLivePlaybackChanged: ((Bool) -> Void)?
     var onSwipeDelete: ((Media) -> Void)?
 
     private var totalPages: Int {
@@ -97,6 +102,11 @@ final class PhotoPagerViewController<SummaryContent: View>: UIViewController, UI
         view.addSubview(pagingScrollView)
     }
 
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        stopAllLivePlayback()
+    }
+
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         let size = view.bounds.size
@@ -112,6 +122,7 @@ final class PhotoPagerViewController<SummaryContent: View>: UIViewController, UI
         targetIndex: Int,
         scrollTrigger: UUID,
         deleteTrigger: UUID,
+        livePlayTrigger: UUID,
         summaryRootView: SummaryContent
     ) {
         let oldIDs = items.map(\.id)
@@ -157,9 +168,18 @@ final class PhotoPagerViewController<SummaryContent: View>: UIViewController, UI
             }
         }
 
+        if livePlayTrigger != lastLivePlayTrigger {
+            lastLivePlayTrigger = livePlayTrigger
+            if currentIndex < items.count,
+               let activePage = mountedPages[items[currentIndex].id] {
+                activePage.toggleInlineLivePlayback()
+            }
+        }
+
         let explicitScroll = scrollTrigger != lastScrollTrigger
         if explicitScroll {
             lastScrollTrigger = scrollTrigger
+            stopAllLivePlayback()
             currentIndex = clampedTarget
             layoutAllPages(keepIndex: clampedTarget, animated: true)
             updateActiveAccessibility()
@@ -171,6 +191,7 @@ final class PhotoPagerViewController<SummaryContent: View>: UIViewController, UI
             layoutAllPages(keepIndex: clampedTarget, animated: false)
             updateActiveAccessibility()
         } else if clampedTarget != currentIndex && !pagingScrollView.isTracking && !pagingScrollView.isDecelerating {
+            stopAllLivePlayback()
             currentIndex = clampedTarget
             layoutAllPages(keepIndex: clampedTarget, animated: true)
             updateActiveAccessibility()
@@ -178,6 +199,13 @@ final class PhotoPagerViewController<SummaryContent: View>: UIViewController, UI
             ensureVisiblePagesMounted()
             updateActiveAccessibility()
         }
+    }
+
+    private func stopAllLivePlayback() {
+        for page in mountedPages.values {
+            page.stopLivePlayback()
+        }
+        onLivePlaybackChanged?(false)
     }
 
     private func displayTargetSize() -> CGSize {
@@ -270,6 +298,9 @@ final class PhotoPagerViewController<SummaryContent: View>: UIViewController, UI
                     page.onZoomChanged = { [weak self] zoomed in
                         self?.onZoomStateChanged?(zoomed)
                     }
+                    page.onLivePlaybackChanged = { [weak self] playing in
+                        self?.onLivePlaybackChanged?(playing)
+                    }
                     page.onSwipeDelete = { [weak self] deletedItem in
                         self?.onSwipeDelete?(deletedItem)
                     }
@@ -304,14 +335,17 @@ final class PhotoPagerViewController<SummaryContent: View>: UIViewController, UI
         let clamped = min(max(0, computed), max(0, totalPages - 1))
 
         if clamped != currentIndex {
-            // Reset zoom on the page we just left
+            // Reset zoom & stop Live Photo playback on the page we just left
             if items.indices.contains(currentIndex) {
-                mountedPages[items[currentIndex].id]?.resetZoom(animated: false)
+                let previousPage = mountedPages[items[currentIndex].id]
+                previousPage?.stopLivePlayback()
+                previousPage?.resetZoom(animated: false)
             }
             currentIndex = clamped
             ensureVisiblePagesMounted()
             updateActiveAccessibility()
             onZoomStateChanged?(false)
+            onLivePlaybackChanged?(false)
             onIndexChanged?(clamped)
         }
     }
@@ -323,20 +357,28 @@ final class PhotoPagerViewController<SummaryContent: View>: UIViewController, UI
     }
 }
 
-// MARK: - Individual 120fps Zoomable Photo Page + Upward Swipe-to-Delete
+// MARK: - Individual 120fps Zoomable Photo Page + Inline Long-Press Live Photo + Upward Swipe Delete
 
 @MainActor
-final class ZoomablePhotoPageView: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegate {
+final class ZoomablePhotoPageView: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegate, PHLivePhotoViewDelegate {
     private let zoomScrollView = UIScrollView()
+    private let mediaContainerView = UIView()
     private let imageView = UIImageView()
+    private var livePhotoView: PHLivePhotoView?
     private let spinner = UIActivityIndicatorView(style: .medium)
     private let deleteBadge = UIView()
     private let deleteLabel = UILabel()
+    private let haptic = UIImpactFeedbackGenerator(style: .light)
 
     private var item: Media?
+    private var targetSize: CGSize = CGSize(width: 1400, height: 1400)
     private var requestID: PHImageRequestID?
+    private var liveRequestID: PHImageRequestID?
+    private var loadedLivePhoto: PHLivePhoto?
     private var highResRequested = false
     private var isZoomedState = false
+    private var isLivePlaying = false
+    private var pendingLivePlay = false
     private var isCurrent = false
     private var isAnimatingDeletion = false
     private var lastBoundsSize: CGSize = .zero
@@ -347,6 +389,15 @@ final class ZoomablePhotoPageView: UIView, UIScrollViewDelegate, UIGestureRecogn
         return tap
     }()
 
+    private lazy var liveLongPressGesture: UILongPressGestureRecognizer = {
+        let press = UILongPressGestureRecognizer(target: self, action: #selector(handleLiveLongPress(_:)))
+        press.minimumPressDuration = 0.22
+        press.allowableMovement = 20
+        press.cancelsTouchesInView = true
+        press.delegate = self
+        return press
+    }()
+
     private lazy var upwardPanGesture: UIPanGestureRecognizer = {
         let pan = UIPanGestureRecognizer(target: self, action: #selector(handleUpwardPan(_:)))
         pan.delegate = self
@@ -355,6 +406,7 @@ final class ZoomablePhotoPageView: UIView, UIScrollViewDelegate, UIGestureRecogn
     }()
 
     var onZoomChanged: ((Bool) -> Void)?
+    var onLivePlaybackChanged: ((Bool) -> Void)?
     var onSwipeDelete: ((Media) -> Void)?
 
     override init(frame: CGRect) {
@@ -373,11 +425,16 @@ final class ZoomablePhotoPageView: UIView, UIScrollViewDelegate, UIGestureRecogn
         zoomScrollView.delegate = self
         addSubview(zoomScrollView)
 
+        mediaContainerView.backgroundColor = .clear
+        mediaContainerView.clipsToBounds = true
+        mediaContainerView.layer.cornerCurve = .continuous
+        mediaContainerView.layer.cornerRadius = 14
+        zoomScrollView.addSubview(mediaContainerView)
+
         imageView.contentMode = .scaleAspectFit
         imageView.clipsToBounds = true
-        imageView.layer.cornerCurve = .continuous
-        imageView.layer.cornerRadius = 14
-        zoomScrollView.addSubview(imageView)
+        imageView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        mediaContainerView.addSubview(imageView)
 
         spinner.color = .white
         spinner.hidesWhenStopped = true
@@ -397,6 +454,7 @@ final class ZoomablePhotoPageView: UIView, UIScrollViewDelegate, UIGestureRecogn
         addSubview(deleteBadge)
 
         zoomScrollView.addGestureRecognizer(doubleTapGesture)
+        zoomScrollView.addGestureRecognizer(liveLongPressGesture)
         addGestureRecognizer(upwardPanGesture)
     }
 
@@ -421,14 +479,19 @@ final class ZoomablePhotoPageView: UIView, UIScrollViewDelegate, UIGestureRecogn
             zoomScrollView.transform = .identity
             zoomScrollView.frame = bounds
             zoomScrollView.zoomScale = 1.0
-            layoutImageViewToFit()
+            layoutMediaToFit()
         }
     }
 
     func configure(item: Media, targetSize: CGSize) {
         self.item = item
+        self.targetSize = targetSize
         self.highResRequested = false
         self.isAnimatingDeletion = false
+        self.loadedLivePhoto = nil
+        self.pendingLivePlay = false
+        stopLivePlayback()
+
         zoomScrollView.transform = .identity
         zoomScrollView.alpha = 1
         zoomScrollView.zoomScale = 1.0
@@ -439,22 +502,28 @@ final class ZoomablePhotoPageView: UIView, UIScrollViewDelegate, UIGestureRecogn
         if let cached = PhotoImageCache.shared.cachedImage(for: item.id, targetSize: targetSize) {
             spinner.stopAnimating()
             imageView.image = cached
-            layoutImageViewToFit()
-            updateAccessibilityMetadata()
-            return
-        }
-
-        imageView.image = nil
-        spinner.startAnimating()
-        let expectedID = item.id
-        requestID = PhotoImageCache.shared.loadImage(for: item, targetSize: targetSize, contentMode: .aspectFit) { [weak self] image, _ in
-            guard let self, self.item?.id == expectedID else { return }
-            self.spinner.stopAnimating()
-            if let image {
-                self.imageView.image = image
-                self.layoutImageViewToFit()
+            layoutMediaToFit()
+        } else {
+            imageView.image = nil
+            spinner.startAnimating()
+            let expectedID = item.id
+            requestID = PhotoImageCache.shared.loadImage(for: item, targetSize: targetSize, contentMode: .aspectFit) { [weak self] image, _ in
+                guard let self, self.item?.id == expectedID else { return }
+                self.spinner.stopAnimating()
+                if let image {
+                    self.imageView.image = image
+                    self.layoutMediaToFit()
+                }
             }
         }
+
+        if item.isLive {
+            preloadLivePhoto(for: item)
+        } else {
+            livePhotoView?.livePhoto = nil
+            livePhotoView?.alpha = 0
+        }
+
         updateAccessibilityMetadata()
     }
 
@@ -463,10 +532,22 @@ final class ZoomablePhotoPageView: UIView, UIScrollViewDelegate, UIGestureRecogn
             PhotoImageCache.shared.cancel(requestID)
             self.requestID = nil
         }
+        if let liveRequestID {
+            PhotoImageCache.shared.cancel(liveRequestID)
+            self.liveRequestID = nil
+        }
+        pendingLivePlay = false
+        stopLivePlayback()
     }
 
     func setActive(_ active: Bool) {
         isCurrent = active
+        if !active {
+            pendingLivePlay = false
+            stopLivePlayback()
+        } else if let item, item.isLive, loadedLivePhoto == nil, liveRequestID == nil {
+            preloadLivePhoto(for: item)
+        }
         updateAccessibilityMetadata()
     }
 
@@ -478,6 +559,7 @@ final class ZoomablePhotoPageView: UIView, UIScrollViewDelegate, UIGestureRecogn
 
     func animateProgrammaticDelete() {
         guard let item, !isAnimatingDeletion else { return }
+        stopLivePlayback()
         isAnimatingDeletion = true
         UIView.animate(withDuration: 0.22, delay: 0, options: [.curveEaseIn]) {
             self.zoomScrollView.transform = CGAffineTransform(translationX: 0, y: -self.bounds.height)
@@ -489,20 +571,186 @@ final class ZoomablePhotoPageView: UIView, UIScrollViewDelegate, UIGestureRecogn
         }
     }
 
+    // MARK: - Inline Live Photo Preloading & Playback
+
+    private func ensureLivePhotoView() -> PHLivePhotoView {
+        if let existing = livePhotoView {
+            existing.frame = mediaContainerView.bounds
+            return existing
+        }
+        let view = PHLivePhotoView(frame: mediaContainerView.bounds)
+        view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        view.contentMode = .scaleAspectFit
+        view.isMuted = false
+        view.isUserInteractionEnabled = false
+        view.playbackGestureRecognizer.isEnabled = false
+        view.delegate = self
+        view.alpha = 0
+        mediaContainerView.addSubview(view)
+        livePhotoView = view
+        return view
+    }
+
+    private func preloadLivePhoto(for item: Media) {
+        guard item.isLive, item.asset != nil else { return }
+        if let cached = PhotoImageCache.shared.cachedLivePhoto(for: item.id) {
+            applyLoadedLivePhoto(cached, for: item.id)
+            return
+        }
+        if let liveRequestID {
+            PhotoImageCache.shared.cancel(liveRequestID)
+            self.liveRequestID = nil
+        }
+        let expectedID = item.id
+        liveRequestID = PhotoImageCache.shared.loadLivePhoto(for: item, targetSize: targetSize) { [weak self] livePhoto in
+            guard let self, self.item?.id == expectedID else { return }
+            self.liveRequestID = nil
+            if let livePhoto {
+                self.applyLoadedLivePhoto(livePhoto, for: expectedID)
+            } else {
+                self.pendingLivePlay = false
+            }
+        }
+    }
+
+    private func applyLoadedLivePhoto(_ livePhoto: PHLivePhoto, for id: String) {
+        guard item?.id == id else { return }
+        loadedLivePhoto = livePhoto
+        let lpView = ensureLivePhotoView()
+        lpView.livePhoto = livePhoto
+        lpView.layoutIfNeeded()
+        if pendingLivePlay && isCurrent && !isAnimatingDeletion {
+            pendingLivePlay = false
+            spinner.stopAnimating()
+            beginInlineLivePlayback()
+        }
+    }
+
+    func toggleInlineLivePlayback() {
+        guard let item, item.isLive else { return }
+        if isLivePlaying || pendingLivePlay {
+            pendingLivePlay = false
+            spinner.stopAnimating()
+            stopLivePlayback()
+        } else {
+            haptic.impactOccurred()
+            if loadedLivePhoto != nil {
+                beginInlineLivePlayback()
+            } else {
+                pendingLivePlay = true
+                spinner.startAnimating()
+                preloadLivePhoto(for: item)
+            }
+        }
+    }
+
+    private func beginInlineLivePlayback() {
+        guard let livePhoto = loadedLivePhoto else { return }
+        configureLiveAudioSession()
+        let lpView = ensureLivePhotoView()
+        if lpView.livePhoto !== livePhoto {
+            lpView.livePhoto = livePhoto
+        }
+        lpView.frame = mediaContainerView.bounds
+        lpView.layoutIfNeeded()
+        UIView.animate(withDuration: 0.12) {
+            lpView.alpha = 1
+        }
+        lpView.startPlayback(with: .full)
+        if !isLivePlaying {
+            isLivePlaying = true
+            onLivePlaybackChanged?(true)
+        }
+    }
+
+    func stopLivePlayback() {
+        pendingLivePlay = false
+        if imageView.image != nil {
+            spinner.stopAnimating()
+        }
+        if let lpView = livePhotoView {
+            lpView.stopPlayback()
+            UIView.animate(withDuration: 0.14) {
+                lpView.alpha = 0
+            }
+        }
+        if isLivePlaying {
+            isLivePlaying = false
+            onLivePlaybackChanged?(false)
+        }
+    }
+
+    private func configureLiveAudioSession() {
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [.mixWithOthers])
+        try? AVAudioSession.sharedInstance().setActive(true)
+    }
+
+    @objc private func handleLiveLongPress(_ gesture: UILongPressGestureRecognizer) {
+        guard let item, item.isLive, !isAnimatingDeletion else { return }
+        switch gesture.state {
+        case .began:
+            haptic.prepare()
+            haptic.impactOccurred()
+            if loadedLivePhoto != nil {
+                beginInlineLivePlayback()
+            } else {
+                pendingLivePlay = true
+                spinner.startAnimating()
+                preloadLivePhoto(for: item)
+            }
+        case .ended, .cancelled, .failed:
+            stopLivePlayback()
+        default:
+            break
+        }
+    }
+
+    // MARK: - PHLivePhotoViewDelegate
+
+    nonisolated func livePhotoView(_ livePhotoView: PHLivePhotoView, willBeginPlaybackWith playbackStyle: PHLivePhotoViewPlaybackStyle) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            UIView.animate(withDuration: 0.12) {
+                self.livePhotoView?.alpha = 1
+            }
+            if !self.isLivePlaying {
+                self.isLivePlaying = true
+                self.onLivePlaybackChanged?(true)
+            }
+        }
+    }
+
+    nonisolated func livePhotoView(_ livePhotoView: PHLivePhotoView, didEndPlaybackWith playbackStyle: PHLivePhotoViewPlaybackStyle) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            UIView.animate(withDuration: 0.16) {
+                self.livePhotoView?.alpha = 0
+            }
+            if self.isLivePlaying {
+                self.isLivePlaying = false
+                self.onLivePlaybackChanged?(false)
+            }
+        }
+    }
+
+    // MARK: - Layout & Zoom
+
     private func updateAccessibilityMetadata() {
         isAccessibilityElement = isCurrent
         accessibilityElementsHidden = !isCurrent
         if isCurrent, let item {
             accessibilityIdentifier = "photo.card"
-            accessibilityLabel = "照片，\(item.day) \(item.time)"
+            accessibilityLabel = "\(item.isLive ? "实况照片" : "照片")，\(item.day) \(item.time)"
             accessibilityValue = isZoomedState ? "已缩放" : "原始大小"
-            accessibilityHint = "双指或双击直接缩放，左右滑动翻看，向上滑动移入待删除"
+            accessibilityHint = item.isLive
+                ? "长按播放实况，双指或双击直接缩放，左右滑动翻看，向上滑动移入待删除"
+                : "双指或双击直接缩放，左右滑动翻看，向上滑动移入待删除"
         } else {
             accessibilityIdentifier = nil
         }
     }
 
-    private func layoutImageViewToFit() {
+    private func layoutMediaToFit() {
         let containerSize = zoomScrollView.bounds.size
         guard containerSize.width > 0, containerSize.height > 0 else { return }
 
@@ -526,21 +774,23 @@ final class ZoomablePhotoPageView: UIView, UIScrollViewDelegate, UIGestureRecogn
         let fittedWidth = floor(imageSize.width * scale)
         let fittedHeight = floor(imageSize.height * scale)
 
-        imageView.frame = CGRect(x: 0, y: 0, width: fittedWidth, height: fittedHeight)
+        mediaContainerView.frame = CGRect(x: 0, y: 0, width: fittedWidth, height: fittedHeight)
+        imageView.frame = mediaContainerView.bounds
+        livePhotoView?.frame = mediaContainerView.bounds
         zoomScrollView.contentSize = CGSize(width: fittedWidth, height: fittedHeight)
-        centerImageView()
+        centerMediaView()
     }
 
-    private func centerImageView() {
+    private func centerMediaView() {
         let boundsSize = zoomScrollView.bounds.size
-        let contentFrame = imageView.frame
+        let contentFrame = mediaContainerView.frame
         let offsetX = max(0, (boundsSize.width - contentFrame.width) * 0.5)
         let offsetY = max(0, (boundsSize.height - contentFrame.height) * 0.5)
         zoomScrollView.contentInset = UIEdgeInsets(top: offsetY, left: offsetX, bottom: offsetY, right: offsetX)
     }
 
     private func updateZoomState(_ zoomed: Bool) {
-        imageView.layer.cornerRadius = zoomed ? 0 : 14
+        mediaContainerView.layer.cornerRadius = zoomed ? 0 : 14
         if isZoomedState != zoomed {
             isZoomedState = zoomed
             updateAccessibilityMetadata()
@@ -560,11 +810,12 @@ final class ZoomablePhotoPageView: UIView, UIScrollViewDelegate, UIGestureRecogn
     // MARK: - Double-Tap Direct Zoom
 
     @objc private func handleDoubleTap(_ gesture: UITapGestureRecognizer) {
+        stopLivePlayback()
         if zoomScrollView.zoomScale > 1.05 {
             zoomScrollView.setZoomScale(1.0, animated: true)
         } else {
             let targetScale: CGFloat = 2.6
-            let point = gesture.location(in: imageView)
+            let point = gesture.location(in: mediaContainerView)
             let width = zoomScrollView.bounds.width / targetScale
             let height = zoomScrollView.bounds.height / targetScale
             let rect = CGRect(
@@ -577,11 +828,14 @@ final class ZoomablePhotoPageView: UIView, UIScrollViewDelegate, UIGestureRecogn
         }
     }
 
-    // MARK: - Upward Swipe-to-Delete Gesture
+    // MARK: - Gesture Delegates & Upward Swipe-to-Delete
 
     override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer === liveLongPressGesture {
+            return item?.isLive == true && !isAnimatingDeletion
+        }
         guard gestureRecognizer === upwardPanGesture else { return true }
-        guard !isAnimatingDeletion, zoomScrollView.zoomScale <= 1.02 else { return false }
+        guard !isAnimatingDeletion, !isLivePlaying, zoomScrollView.zoomScale <= 1.02 else { return false }
         let velocity = upwardPanGesture.velocity(in: self)
         // Strictly upward swipe only; horizontal drags pass straight to outer UIScrollView
         return velocity.y < -60 && abs(velocity.y) > abs(velocity.x) * 1.25
@@ -594,6 +848,7 @@ final class ZoomablePhotoPageView: UIView, UIScrollViewDelegate, UIGestureRecogn
 
         switch gesture.state {
         case .began, .changed:
+            stopLivePlayback()
             let dy = min(0, translation.y)
             let progress = min(1, max(0, -dy / 115))
             let scale = 1 - progress * 0.07
@@ -642,11 +897,11 @@ final class ZoomablePhotoPageView: UIView, UIScrollViewDelegate, UIGestureRecogn
     // MARK: - UIScrollViewDelegate
 
     func viewForZooming(in scrollView: UIScrollView) -> UIView? {
-        imageView
+        mediaContainerView
     }
 
     func scrollViewDidZoom(_ scrollView: UIScrollView) {
-        centerImageView()
+        centerMediaView()
         updateZoomState(scrollView.zoomScale > 1.02)
     }
 

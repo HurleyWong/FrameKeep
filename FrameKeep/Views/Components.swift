@@ -8,11 +8,13 @@ final class PhotoImageCache {
     static let shared = PhotoImageCache()
 
     private let cache = NSCache<NSString, UIImage>()
+    private let liveCache = NSCache<NSString, PHLivePhoto>()
     private let manager = PHCachingImageManager()
 
     private init() {
         cache.countLimit = 80
         cache.totalCostLimit = 220 * 1024 * 1024
+        liveCache.countLimit = 12
         manager.allowsCachingHighQualityImages = true
     }
 
@@ -125,6 +127,52 @@ final class PhotoImageCache {
                     completion(result, isDegraded)
                 } else if !isDegraded {
                     completion(nil, false)
+                }
+            }
+        }
+    }
+
+    func cachedLivePhoto(for id: String) -> PHLivePhoto? {
+        liveCache.object(forKey: id as NSString)
+    }
+
+    @discardableResult
+    func loadLivePhoto(
+        for item: Media,
+        targetSize: CGSize,
+        completion: @escaping @MainActor (PHLivePhoto?) -> Void
+    ) -> PHImageRequestID? {
+        if let hit = cachedLivePhoto(for: item.id) {
+            completion(hit)
+            return nil
+        }
+        guard item.isLive, let asset = item.asset else {
+            completion(nil)
+            return nil
+        }
+
+        let options = PHLivePhotoRequestOptions()
+        options.isNetworkAccessAllowed = true
+        options.deliveryMode = .highQualityFormat
+        let id = item.id
+
+        return manager.requestLivePhoto(
+            for: asset,
+            targetSize: targetSize,
+            contentMode: .aspectFit,
+            options: options
+        ) { [weak self] livePhoto, info in
+            let cancelled = (info?[PHImageCancelledKey] as? Bool) == true
+            guard !cancelled else { return }
+            let isDegraded = (info?[PHImageResultIsDegradedKey] as? Bool) == true
+            Task { @MainActor in
+                if let livePhoto {
+                    if !isDegraded {
+                        self?.liveCache.setObject(livePhoto, forKey: id as NSString)
+                    }
+                    completion(livePhoto)
+                } else if !isDegraded {
+                    completion(nil)
                 }
             }
         }
